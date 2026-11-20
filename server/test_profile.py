@@ -45,7 +45,7 @@ def make_box(provider: ScriptedProvider) -> AgentToolbox:
         provider=provider,
         schema_text="",
     )
-    return AgentToolbox(sources=[source], today=date(2026, 11, 19))
+    return AgentToolbox(sources=[source], today=date(2026, 11, 19), question="算法总览")
 
 
 class TableProfileTest(unittest.IsolatedAsyncioTestCase):

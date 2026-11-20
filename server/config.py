@@ -85,6 +85,73 @@ class Settings:
     agent_max_steps: int = field(
         default_factory=lambda: _env_int("AGENT_MAX_STEPS", 12)
     )
+    # 原生 tool calling（Anthropic tools/tool_use/tool_result）；默认关闭。
+    # 打开后同一步可并行调多个工具、参数由协议层校验；不符合预期时随时改回 false。
+    agent_native_tools: bool = field(
+        default_factory=lambda: _env_bool("AGENT_NATIVE_TOOLS", False)
+    )
+    # 计划阶段：先给出“对象/时间/口径/候选表/验收标准”，再决定是否执行。
+    agent_plan_stage: bool = field(
+        default_factory=lambda: _env_bool("AGENT_PLAN_STAGE", True)
+    )
+    # 冷站类问题没写租户时先反问，不替用户猜客户（默认开启）。
+    agent_ask_tenant: bool = field(
+        default_factory=lambda: _env_bool("AGENT_ASK_TENANT", True)
+    )
+    # 答案数字回验：off / annotate（对不上的数字追加“数字核对”说明）。
+    answer_verify: str = field(
+        default_factory=lambda: _env("ANSWER_VERIFY", "annotate").lower()
+    )
+    # 交付前自检（租户/时间/口径/空表/数字），不通过就在答案末尾追加“自检”段。
+    answer_selfcheck: bool = field(
+        default_factory=lambda: _env_bool("ANSWER_SELFCHECK", True)
+    )
+    # 按问题加载技能说明（SCOP/小时维度/算法表）。
+    agent_skills: bool = field(
+        default_factory=lambda: _env_bool("AGENT_SKILLS", True)
+    )
+    # 口径记忆：把每个租户上次结论的关键数字作为参考注入提示词。
+    agent_caliber_memory: bool = field(
+        default_factory=lambda: _env_bool("AGENT_CALIBER_MEMORY", True)
+    )
+    # 工具结果超过这个字符数就落盘，只在上下文里留摘要 + 路径。
+    agent_spill_chars: int = field(
+        default_factory=lambda: max(_env_int("AGENT_SPILL_CHARS", 6000), 0)
+    )
+    # 提示词里保留最近几步观察原文，更早的压成摘要（0=不压缩）。
+    agent_observation_window: int = field(
+        default_factory=lambda: max(_env_int("AGENT_OBSERVATION_WINDOW", 6), 0)
+    )
+    # 调查续跑：把每次调查落盘，“继续上次调查”时用事实包接着查。
+    agent_resume: bool = field(
+        default_factory=lambda: _env_bool("AGENT_RESUME", True)
+    )
+    # 同时进行的调查上限，超出排队；0 表示不限制。
+    agent_max_concurrency: int = field(
+        default_factory=lambda: max(_env_int("AGENT_MAX_CONCURRENCY", 4), 0)
+    )
+    # 未开启“分析过程”时，是否仍用 thinking 块推送真实进度（前端已有渲染）。
+    agent_progress_blocks: bool = field(
+        default_factory=lambda: _env_bool("AGENT_PROGRESS_BLOCKS", True)
+    )
+    # 一次提问的硬上限：超过就返回已有结果，避免请求悬挂、也避免空烧模型和 Archery。
+    agent_deadline_seconds: float = field(
+        default_factory=lambda: max(
+            10.0, min(_env_float("AGENT_DEADLINE_SECONDS", 150.0), 600.0)
+        )
+    )
+    # 模型瞬态错误（429/5xx/超时）重试次数；退避 0.4s 起、倍增至 4s。
+    llm_max_retries: int = field(
+        default_factory=lambda: max(0, min(_env_int("LLM_MAX_RETRIES", 2), 5))
+    )
+    # 指标结果短期缓存：同指标/同区间/同源在 TTL 内复用；0 表示关闭。
+    metric_cache_ttl_seconds: int = field(
+        default_factory=lambda: max(0, _env_int("METRIC_CACHE_TTL_SECONDS", 120))
+    )
+    # 请求级 trace（JSONL），用于回放与成本核算。
+    trace_enabled: bool = field(
+        default_factory=lambda: _env_bool("AGENT_TRACE_ENABLED", True)
+    )
 
     # 库表结构快照：启动时后台预热当前租户，减少第一次字段检索的等待。
     schema_cache_ttl_seconds: int = field(

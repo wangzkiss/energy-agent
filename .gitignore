@@ -9,6 +9,8 @@ __pycache__/
 *.pyc
 *.log
 logs/
+data/
 .backup-*/
 .venv/
 .DS_Store
+.idea/

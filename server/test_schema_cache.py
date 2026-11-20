@@ -103,6 +103,7 @@ class SchemaCacheTest(unittest.IsolatedAsyncioTestCase):
                 sources=[make_source(provider)],
                 today=date(2026, 11, 19),
                 schema_cache=cache,
+                question="算法 SCOP 字段有哪些",
             )
             outcome = await box.execute("search_columns", {"keyword": "scop"})
             self.assertTrue(outcome.ok)
@@ -114,6 +115,80 @@ class SchemaCacheTest(unittest.IsolatedAsyncioTestCase):
             again = await box.execute("search_columns", {"keyword": "meter"})
             self.assertIn("meter_id", again.summary)
             self.assertEqual(len(provider.sqls), calls_after_build)
+
+
+class SchemaSearchTest(unittest.TestCase):
+    """字段检索：同义词展开 + 相关度排序（不连库）。"""
+
+    def snapshot(self):
+        from schema_cache import SchemaSnapshot
+
+        return SchemaSnapshot(
+            database="demo",
+            built_at=0.0,
+            tables={
+                "dwr_eo_meter_demand_di": [
+                    {"name": "max_demand", "type": "double", "comment": "最大需量"},
+                    {"name": "meter_id", "type": "bigint", "comment": "表计ID"},
+                ],
+                "dim_eo_d_space": [
+                    {"name": "space_name", "type": "varchar", "comment": "需量说明"},
+                    {"name": "id", "type": "bigint", "comment": "主键"},
+                ],
+                "dwr_eo_alarm_di": [
+                    {"name": "alarm_time", "type": "datetime", "comment": "告警时间"},
+                ],
+            },
+        )
+
+    def test_synonym_expands_chinese_business_word(self) -> None:
+        hits = self.snapshot().search(["需量"])
+        self.assertEqual(hits[0]["COLUMN_NAME"], "max_demand")
+        self.assertEqual(hits[0]["TABLE_NAME"], "dwr_eo_meter_demand_di")
+
+    def test_synonym_finds_columns_without_chinese_text(self) -> None:
+        """中文词在字段名和注释里都不出现，只能靠同义词命中——这是新增召回。"""
+        from schema_cache import SchemaSnapshot, expand_terms
+
+        column = {"name": "max_demand", "type": "double", "comment": "最大功率"}
+        self.assertNotIn("需量", column["name"] + column["comment"])
+        self.assertTrue({"demand", "max_demand"} <= expand_terms(["需量"]))
+        snapshot = SchemaSnapshot(database="demo", built_at=0.0, tables={"dwr_eo_load_di": [column]})
+        self.assertEqual(snapshot.search(["需量"])[0]["COLUMN_NAME"], "max_demand")
+
+    def test_exact_column_name_outranks_comment_match(self) -> None:
+        hits = self.snapshot().search(["demand"])
+        self.assertEqual(hits[0]["COLUMN_NAME"], "max_demand")
+
+    def test_common_token_does_not_swamp_results(self) -> None:
+        hits = self.snapshot().search(["告警"])
+        self.assertEqual(hits[0]["COLUMN_NAME"], "alarm_time")
+
+    def test_empty_tokens(self) -> None:
+        self.assertEqual(self.snapshot().search([]), [])
+
+    def test_limit_is_respected(self) -> None:
+        hits = self.snapshot().search(["id", "demand", "告警"], limit=2)
+        self.assertEqual(len(hits), 2)
+        self.assertIn("SCORE", hits[0])
+
+
+class SearchColumnsSqlTest(unittest.TestCase):
+    """search_columns 的兜底 SQL 不许出现 OR（守卫/Archery 都会拒）。"""
+
+    def test_fallback_sql_has_no_or(self) -> None:
+        provider = FakeProvider()
+        box = AgentToolbox(
+            sources=[make_source(provider)],
+            today=date(2026, 11, 19),
+            schema_cache=None,
+        )
+        outcome = asyncio.run(box.execute("search_columns", {"keyword": "需量 scop"}))
+        self.assertTrue(outcome.ok, outcome.error)
+        sql = next(item for item in provider.sqls if "information_schema.COLUMNS" in item)
+        self.assertNotIn(" OR ", sql.upper())
+        self.assertIn("GREATEST", sql)
+        self.assertIn("COALESCE", sql)
 
 
 class AdaptiveStepsTest(unittest.TestCase):

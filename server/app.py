@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -19,6 +21,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 import prewarm
+import trace as trace_log
+import usage as usage_meter
 from agent import EnergyAgent, detect_intent
 from caches import SCHEMA_CACHE, SQL_CACHE
 from config import settings
@@ -32,6 +36,7 @@ from models import ChatRequest, content_to_text, latest_user_text
 from providers import get_provider
 from semantic import plan_question
 from tenants import tenant_rows
+from toolbox import metric_cache_stats
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,7 +45,7 @@ logging.basicConfig(
 logger = logging.getLogger("energy-bff")
 
 provider = get_provider()
-llm = LLMClient()
+llm = LLMClient(max_retries=settings.llm_max_retries)
 agent = EnergyAgent(provider, llm)
 
 
@@ -70,7 +75,7 @@ app.add_middleware(
 def _apply_model_config(config: dict[str, Any]) -> None:
     """设置页保存后重建客户端，并让 Agent / 调查循环立即使用新模型。"""
     global llm
-    client = LLMClient(config)
+    client = LLMClient(config, max_retries=settings.llm_max_retries)
     llm = client
     agent.llm = client
     investigator = getattr(agent, "investigator", None)
@@ -115,6 +120,88 @@ def _line_delay(line_count: int) -> float:
         return 0.0
     # 单行最少 25ms、最多 180ms；总时长受 ANSWER_STREAM_SECONDS 控制。
     return min(0.18, max(0.025, target / line_count))
+
+
+def _write_trace(
+    request_id: str,
+    question: str,
+    result: Any,
+    duration: float,
+    *,
+    usage: dict[str, Any] | None = None,
+    timeout: bool = False,
+) -> None:
+    """每次提问写一行 trace，供回放、成本核算和失败定位。"""
+    if not settings.trace_enabled:
+        return
+    facts = getattr(result, "facts", None) or {}
+    trace_log.write(
+        {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "request_id": request_id,
+            "question": " ".join(str(question).split())[:160],
+            "intent": getattr(result, "intent", None),
+            "outcome": "timeout" if timeout else ("ok" if result is not None else "error"),
+            "duration_seconds": round(duration, 2),
+            "tool_calls": len(facts.get("tool_calls") or []),
+            "sql_queries": len(facts.get("sql_log") or []),
+            # 每步工具明细 + 数字回验结果：定位慢在哪、错在哪都靠这两块。
+            "steps": facts.get("agent_steps") or [],
+            "verify": facts.get("verify") or {},
+            "usage": usage or {},
+            "model": llm.model,
+        }
+    )
+
+
+_ANSWER_LIMITER: asyncio.Semaphore | None = None
+_IN_FLIGHT = 0
+
+
+def _limiter() -> asyncio.Semaphore | None:
+    """全局并发闸门：保护 Archery 会话和模型配额。0 表示不限制。"""
+    global _ANSWER_LIMITER
+    if settings.agent_max_concurrency <= 0:
+        return None
+    if _ANSWER_LIMITER is None:
+        _ANSWER_LIMITER = asyncio.Semaphore(settings.agent_max_concurrency)
+    return _ANSWER_LIMITER
+
+
+async def _with_limit(coro: Any) -> Any:
+    global _IN_FLIGHT
+    limiter = _limiter()
+    if limiter is None:
+        return await coro
+    async with limiter:
+        _IN_FLIGHT += 1
+        try:
+            return await coro
+        finally:
+            _IN_FLIGHT -= 1
+
+
+def _extract_query_log(answer: str) -> list[dict[str, Any]] | None:
+    """把答案里的 ```query-log 块解析成结构化记录，供 SSE 事件和外部客户端使用。"""
+    match = re.search(r"```query-log\s*(\{.*?\})\s*```", answer or "", re.S)
+    if not match:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except (ValueError, TypeError):
+        return None
+    records = payload.get("records") if isinstance(payload, dict) else None
+    return records if isinstance(records, list) else None
+
+
+async def _stop_task(task: asyncio.Task[Any] | None) -> None:
+    """客户端断开时取消仍在执行的调查任务。"""
+    if task is None or task.done():
+        return
+    logger.info("client disconnected: cancelling in-flight investigation")
+    task.cancel()
+    with contextlib.suppress(BaseException):  # noqa: BLE001 - 关流只关心任务停下
+        await task
 
 
 def _stages(question: str) -> list[str]:
@@ -219,7 +306,14 @@ async def health() -> dict[str, Any]:
         ),
         "sql_investigation": "llm_tool_loop",
         "agent_tool_loop": settings.agent_tool_loop,
+        "agent_native_tools": settings.agent_native_tools,
+        "agent_max_concurrency": settings.agent_max_concurrency,
+        "agent_in_flight": _IN_FLIGHT,
+        "agent_progress_blocks": settings.agent_progress_blocks,
+        "answer_verify": settings.answer_verify,
         "agent_max_steps": settings.agent_max_steps,
+        "agent_deadline_seconds": settings.agent_deadline_seconds,
+        "llm_max_retries": llm.max_retries,
         "answer_stream_seconds": settings.answer_stream_seconds,
         "agent_tools": [
             "metric",
@@ -235,6 +329,8 @@ async def health() -> dict[str, Any]:
         "schema_cache": SCHEMA_CACHE.stats(),
         "schema_prewarm": prewarm.STATUS.as_dict(),
         "sql_cache": SQL_CACHE.stats(),
+        "metric_cache": metric_cache_stats(),
+        "trace": {"enabled": settings.trace_enabled, "path": str(trace_log.TRACE_PATH)},
     }
 
 
@@ -398,13 +494,28 @@ async def messages(request: Request):
     started = time.perf_counter()
 
     if not body.stream:
-        result = await agent.answer(question, thinking_enabled, history=history)
+        usage_meter.begin()
+        try:
+            result = await asyncio.wait_for(
+                _with_limit(agent.answer(question, thinking_enabled, history=history)),
+                timeout=settings.agent_deadline_seconds,
+            )
+        except asyncio.TimeoutError:
+            _write_trace(request_id, question, None, time.perf_counter() - started, timeout=True)
+            raise HTTPException(
+                status_code=504,
+                detail=f"查询超时（超过 {settings.agent_deadline_seconds:.0f} 秒）",
+            )
+        tokens = usage_meter.snapshot()
         logger.info(
-            "chat intent=%s duration=%.2fs provider=%s",
+            "chat intent=%s duration=%.2fs provider=%s tokens=%s/%s",
             result.intent,
             time.perf_counter() - started,
             result.facts.get("mode", provider.mode),
+            tokens["input_tokens"],
+            tokens["output_tokens"],
         )
+        _write_trace(request_id, question, result, time.perf_counter() - started, usage=tokens)
         return JSONResponse(
             content={
                 "id": request_id,
@@ -415,15 +526,17 @@ async def messages(request: Request):
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
                 "usage": {
-                    "input_tokens": 0,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
-                    "output_tokens": 0,
+                    "input_tokens": tokens["input_tokens"],
+                    "cache_creation_input_tokens": tokens["cache_creation_input_tokens"],
+                    "cache_read_input_tokens": tokens["cache_read_input_tokens"],
+                    "output_tokens": tokens["output_tokens"],
                 },
             }
         )
 
     async def event_stream() -> AsyncIterator[str]:
+        # 每个流式请求一个独立的计量桶；answer_task 继承该上下文。
+        usage_meter.begin()
         yield _sse(
             "message_start",
             {
@@ -435,18 +548,28 @@ async def messages(request: Request):
         # 真实进度：agent 每执行一步（解析问题/查表结构/读知识/跑指标/跑 SQL）
         # 都会推一条 stage，前端因此看到的是实际调查过程，而不是预置文案。
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        outcome: dict[str, Any] = {"result": None, "error": None}
+        outcome: dict[str, Any] = {"result": None, "error": None, "timeout": False}
 
         async def progress(text: str) -> None:
             await queue.put(("stage", text))
 
         async def run() -> None:
             try:
-                outcome["result"] = await agent.answer(
-                    question,
-                    thinking_enabled,
-                    history=history,
-                    progress=progress,
+                outcome["result"] = await asyncio.wait_for(
+                    _with_limit(
+                        agent.answer(
+                            question,
+                            thinking_enabled,
+                            history=history,
+                            progress=progress,
+                        )
+                    ),
+                    timeout=settings.agent_deadline_seconds,
+                )
+            except asyncio.TimeoutError:
+                outcome["timeout"] = True
+                logger.warning(
+                    "agent deadline exceeded: %.0fs", settings.agent_deadline_seconds
                 )
             except Exception as exc:  # noqa: BLE001 - 保留可读错误
                 logger.exception("agent failed")
@@ -457,6 +580,7 @@ async def messages(request: Request):
         answer_task = asyncio.create_task(run())
         block_index = 0
         thinking_index: int | None = None
+        progress_index: int | None = None
         first_stage = True
 
         if thinking_enabled:
@@ -470,97 +594,141 @@ async def messages(request: Request):
             )
             thinking_index = block_index
             block_index += 1
-
-        while True:
-            kind, payload = await queue.get()
-            if kind == "done":
-                break
-            if thinking_index is None:
-                continue
-            prefix = "" if first_stage else "\n\n"
-            first_stage = False
+        elif settings.agent_progress_blocks:
+            # 用户没勾选“分析过程”时，仍然让他看到真实进度：用一个 thinking 块承载
+            # 工具步骤（前端已有渲染），同时额外发 event: stage 供其它客户端消费。
             yield _sse(
-                "content_block_delta",
+                "content_block_start",
                 {
-                    "type": "content_block_delta",
-                    "index": thinking_index,
+                    "type": "content_block_start",
+                    "index": block_index,
+                    "content_block": {"type": "thinking", "thinking": ""},
+                },
+            )
+            progress_index = block_index
+            block_index += 1
+
+        stream_index = thinking_index if thinking_index is not None else progress_index
+
+        try:
+            while True:
+                kind, payload = await queue.get()
+                if kind == "done":
+                    break
+                # 结构化进度事件：不依赖 thinking 开关，任何客户端都能拿到阶段名。
+                yield _sse("stage", {"type": "stage", "stage": str(payload)})
+                if stream_index is None:
+                    continue
+                prefix = "" if first_stage else "\n\n"
+                first_stage = False
+                yield _sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": stream_index,
+                        "delta": {
+                            "type": "thinking_delta",
+                            "thinking": prefix + str(payload),
+                        },
+                    },
+                )
+
+            if stream_index is not None:
+                yield _sse(
+                    "content_block_stop",
+                    {"type": "content_block_stop", "index": stream_index},
+                )
+
+            result = outcome["result"]
+            error_text = (
+                f"查询失败：{outcome['error']}" if outcome["error"] is not None else ""
+            )
+            if result is None and not error_text:
+                error_text = (
+                    f"查询超时（超过 {settings.agent_deadline_seconds:.0f} 秒），"
+                    "已停止继续查询；可以把问题拆小或缩短时间范围再试。"
+                    if outcome.get("timeout")
+                    else "查询没有返回结果，请稍后重试。"
+                )
+
+            text_index = block_index
+            yield _sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": text_index,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            )
+
+            answer_text = result.answer if result else error_text
+            # 结构化查询记录：前端可以继续用答案里的 ```query-log 块，
+            # 其它客户端直接消费这个事件，不用解析 Markdown。
+            query_records = _extract_query_log(answer_text) if result else None
+            if query_records:
+                yield _sse(
+                    "query_log",
+                    {"type": "query_log", "records": query_records},
+                )
+            # 逐行输出：Markdown 表格/列表按整行出现，阅读节奏接近“打字机”。
+            lines = _line_chunks(answer_text)
+            delay = _line_delay(len(lines))
+            for line in lines:
+                yield _sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": text_index,
+                        "delta": {"type": "text_delta", "text": line},
+                    },
+                )
+                if delay:
+                    await asyncio.sleep(delay)
+
+            yield _sse(
+                "content_block_stop",
+                {"type": "content_block_stop", "index": text_index},
+            )
+            tokens = usage_meter.snapshot()
+            yield _sse(
+                "message_delta",
+                {
+                    "type": "message_delta",
                     "delta": {
-                        "type": "thinking_delta",
-                        "thinking": prefix + str(payload),
+                        "stop_reason": "end_turn",
+                        "stop_sequence": None,
+                        "title": result.title if result else "查询失败",
+                    },
+                    "usage": {
+                        "input_tokens": tokens["input_tokens"],
+                        "cache_creation_input_tokens": tokens["cache_creation_input_tokens"],
+                        "cache_read_input_tokens": tokens["cache_read_input_tokens"],
+                        "output_tokens": tokens["output_tokens"],
                     },
                 },
             )
-
-        if thinking_index is not None:
-            yield _sse(
-                "content_block_stop",
-                {"type": "content_block_stop", "index": thinking_index},
+            yield _sse("message_stop", {"type": "message_stop"})
+            logger.info(
+                "chat intent=%s duration=%.2fs provider=%s tokens=%s/%s",
+                result.intent
+                if result
+                else ("timeout" if outcome.get("timeout") else "error"),
+                time.perf_counter() - started,
+                provider.mode,
+                tokens["input_tokens"],
+                tokens["output_tokens"],
             )
-
-        result = outcome["result"]
-        error_text = (
-            f"查询失败：{outcome['error']}" if outcome["error"] is not None else ""
-        )
-        if result is None and not error_text:
-            error_text = "查询没有返回结果，请稍后重试。"
-
-        # 保留任务引用，避免未 await 的任务被垃圾回收。
-        _ = answer_task
-
-        text_index = block_index
-        yield _sse(
-            "content_block_start",
-            {
-                "type": "content_block_start",
-                "index": text_index,
-                "content_block": {"type": "text", "text": ""},
-            },
-        )
-
-        answer_text = result.answer if result else error_text
-        # 逐行输出：Markdown 表格/列表按整行出现，阅读节奏接近“打字机”。
-        lines = _line_chunks(answer_text)
-        delay = _line_delay(len(lines))
-        for line in lines:
-            yield _sse(
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": text_index,
-                    "delta": {"type": "text_delta", "text": line},
-                },
+            _write_trace(
+                request_id,
+                question,
+                result,
+                time.perf_counter() - started,
+                usage=tokens,
+                timeout=bool(outcome.get("timeout")),
             )
-            if delay:
-                await asyncio.sleep(delay)
-
-        yield _sse(
-            "content_block_stop",
-            {"type": "content_block_stop", "index": text_index},
-        )
-        yield _sse(
-            "message_delta",
-            {
-                "type": "message_delta",
-                "delta": {
-                    "stop_reason": "end_turn",
-                    "stop_sequence": None,
-                    "title": result.title if result else "查询失败",
-                },
-                "usage": {
-                    "input_tokens": 0,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
-                    "output_tokens": 0,
-                },
-            },
-        )
-        yield _sse("message_stop", {"type": "message_stop"})
-        logger.info(
-            "chat intent=%s duration=%.2fs provider=%s",
-            result.intent if result else "error",
-            time.perf_counter() - started,
-            provider.mode,
-        )
+        finally:
+            # 用户关页面/断连时生成器被关闭：取消仍在跑的调查，别继续空烧模型和 Archery。
+            await _stop_task(answer_task)
 
     return StreamingResponse(
         event_stream(),

@@ -298,7 +298,7 @@ TABLES: dict[str, dict[str, Any]] = {
         "grain": "site_id + data_time",
         "purpose": (
             "冷站系统 SCOP 的落库表：system_scop、当前冷负荷、在运主机数；"
-            "SCOP 问题应先查这里，有值就直接用"
+            "仅在问题明确提到“算法/预测/调度”时才查这里，否则用业务表算 SCOP"
         ),
         "used_for": [],
         "key_fields": {
@@ -318,6 +318,7 @@ TABLES: dict[str, dict[str, Any]] = {
         "not_for": [
             "亨通 2026-11-19 实测 0 行：算法未跑或未接入，不能当 0 SCOP",
             "没有 tenant_id 时不能查（表有 tenant_id，必须带租户过滤）",
+            "问题没提“算法”时不要查本表（用户明确要求：algo_* 表只在算法相关问题里用）",
         ],
         "profile_nwdy": "南网能源 0 行；亨通 0 行",
     },

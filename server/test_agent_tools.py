@@ -111,6 +111,79 @@ class FakeLLM:
         return self.replies.pop(0)
 
 
+class AlgoTableGateTest(unittest.TestCase):
+    """问题没提"算法"时不许碰 algo_* 表；提了才放行。"""
+
+    def make_box(self, question: str) -> tuple[AgentToolbox, FakeProvider]:
+        provider = FakeProvider()
+        box = AgentToolbox(
+            sources=[doris_source(provider)],
+            today=date(2026, 11, 19),
+            question=question,
+        )
+        return box, provider
+
+    def test_blocks_algo_sql_without_algorithm_word(self) -> None:
+        box, provider = self.make_box("查询一下昨日每个冷站的scop值，小时维度的")
+        outcome = asyncio.run(
+            box.execute(
+                "run_sql",
+                {
+                    "source": "doris",
+                    "sql": "SELECT system_scop FROM nwdy_dm.algo_overview_kpi "
+                    "WHERE tenant_id = 1026 LIMIT 5",
+                },
+            )
+        )
+        self.assertFalse(outcome.ok)
+        self.assertIn("algo_overview_kpi", outcome.error or "")
+        self.assertEqual(provider.calls, [])
+
+    def test_blocks_algo_table_profile_without_algorithm_word(self) -> None:
+        box, provider = self.make_box("每个冷站昨天 SCOP 多少")
+        outcome = asyncio.run(
+            box.execute("table_profile", {"source": "doris", "table": "algo_overview_kpi"})
+        )
+        self.assertFalse(outcome.ok)
+        self.assertEqual(provider.calls, [])
+
+    def test_allows_algo_when_question_mentions_algorithm(self) -> None:
+        box, provider = self.make_box("昨天冷站算法算出来的 SCOP 是多少")
+        self.assertTrue(box.allow_algo_tables)
+        outcome = asyncio.run(
+            box.execute(
+                "run_sql",
+                {
+                    "source": "doris",
+                    "sql": "SELECT system_scop FROM nwdy_dm.algo_overview_kpi "
+                    "WHERE tenant_id = 1026 AND data_time = '2026-11-18' LIMIT 5",
+                },
+            )
+        )
+        self.assertTrue(outcome.ok, outcome.error)
+        self.assertTrue(provider.calls)
+
+    def test_blocks_algorithm_schedule_table_without_algorithm_word(self) -> None:
+        """eo_cold_algo_schedule* 名字不带 algo_ 前缀，但本质也是算法表。"""
+        box, provider = self.make_box("昨天每个冷站小时 SCOP")
+        outcome = asyncio.run(
+            box.execute(
+                "table_profile",
+                {"source": "doris", "table": "eo_cold_algo_schedule_hourly"},
+            )
+        )
+        self.assertFalse(outcome.ok)
+        self.assertIn("算法表", outcome.error or "")
+        self.assertEqual(provider.calls, [])
+
+    def test_find_tables_hides_algo_tables(self) -> None:
+        box, _ = self.make_box("冷站有哪些表")
+        outcome = asyncio.run(box.execute("find_tables", {"keyword": ""}))
+        self.assertTrue(outcome.ok)
+        self.assertNotIn("algo_overview_kpi", outcome.summary)
+        self.assertNotIn("algo_", outcome.summary)
+
+
 class ToolboxTest(unittest.TestCase):
     def setUp(self) -> None:
         self.provider = FakeProvider()
@@ -156,6 +229,26 @@ class ToolboxTest(unittest.TestCase):
         )
         self.assertTrue(outcome.ok)
         self.assertIn("meter_id", outcome.summary)
+
+    def test_run_sql_rewrites_or_before_guard(self) -> None:
+        """模型写 (a LIKE '%35%' OR a LIKE '%36%') 时，应改写成 RLIKE 后直接执行。"""
+        outcome = asyncio.run(
+            self.box.execute(
+                "run_sql",
+                {
+                    "source": "doris",
+                    "sql": "SELECT meter_id FROM nwdy_dm.dm_eo_e_meter_di "
+                    "WHERE tenant_id = 1026 AND data_time = '2026-11-18' "
+                    "AND (meter_name LIKE '%35%' OR meter_name LIKE '%36%') LIMIT 5",
+                },
+            )
+        )
+        self.assertTrue(outcome.ok, outcome.error)
+        executed = self.provider.calls[-1]
+        self.assertNotIn(" OR ", executed.upper())
+        self.assertIn("RLIKE", executed)
+        self.assertTrue(outcome.facts.get("or_rewritten"))
+        self.assertIn("已把 OR 改写成", outcome.summary)
 
     def test_read_code_whitelist(self) -> None:
         ok = self.box.execute("read_code", {"query": "energy_total", "path": "server/providers.py"})

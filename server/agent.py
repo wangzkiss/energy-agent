@@ -21,6 +21,12 @@ from investigator import DataInvestigator
 from concepts import concept_answer
 from knowledge import knowledge_answer
 from llm import LLMClient, LLMError
+from planning import (
+    TENANT_REQUIRED_INTENTS,
+    build_plan,
+    tenant_choices,
+    tenant_prompt,
+)
 from providers import (
     EnergyProvider,
     MySQLArcheryProvider,
@@ -30,6 +36,10 @@ from providers import (
 )
 from semantic import METRICS, QuestionPlan, plan_question
 from tenants import Tenant, resolve_tenant, tenant_answer, tenant_rows
+import caliber
+import investigations
+import selfcheck
+import verifier
 
 logger = logging.getLogger("energy-agent")
 
@@ -84,6 +94,52 @@ CAPABILITY_TEXT = """### 我能查什么
 - 南网能源昨天总用电查哪张表、哪些字段？
 - 那今天呢？/ 那荣耀呢？/ 那 37 层呢？
 """
+
+
+# 澄清：只对“裸问题”追问。带 SCOP/状态/怎么算等关键词的问题说明用户已经指明方向，
+# 追问反而会打断——这类问题交给固定模板或调查循环。
+CLARIFY_LABELS: dict[str, str] = {
+    "cold_station_config": "配置清单（配置了哪些冷站）",
+    "cold_station_electricity": "用电量（kWh）",
+    "cold_station_cooling": "供冷量（冷量）",
+    "device_count": "设备数量",
+    "meter_count": "表计数量",
+}
+CLARIFY_HINTS: dict[str, str] = {
+    "cold_station_config": "配置清单",
+    "cold_station_electricity": "用电量",
+    "cold_station_cooling": "冷量",
+    "device_count": "数量",
+    "meter_count": "数量",
+}
+CLARIFY_BLOCKERS = (
+    "scop",
+    "能效",
+    "冷量",
+    "用电",
+    "电耗",
+    "耗电",
+    "怎么",
+    "如何",
+    "为什么",
+    "原因",
+    "对应",
+    "状态",
+    "趋势",
+    "排名",
+    "对比",
+    "异常",
+    "缺数",
+    "字段",
+    "表结构",
+)
+CLARIFY_MAX_BARE_CHARS = 8
+ENTITY_LABELS: dict[str, str] = {
+    "cold_station": "冷站",
+    "device": "设备",
+    "meter": "表计",
+    "device+meter": "设备和表计",
+}
 
 
 @dataclass
@@ -593,7 +649,158 @@ class EnergyAgent:
         if hasattr(self.investigator, "today"):
             self.investigator.today = self.today
 
+    def _clarification(
+        self, plan: QuestionPlan, question: str, context: ConversationContext
+    ) -> AgentResult | None:
+        """只对“裸问题”追问口径；带方向词的问题交给模板/调查循环。"""
+        if context.metric or not plan.candidates or plan.confidence > 0.5:
+            return None
+        lowered = question.lower()
+        if any(word in lowered for word in CLARIFY_BLOCKERS):
+            return None
+        bare = re.sub(r"[\s?？。！!,，、]+", "", question)
+        for name in ("南网能源", "亨通", "南网", "荣耀"):
+            bare = bare.replace(name, "")
+        if not bare or len(bare) > CLARIFY_MAX_BARE_CHARS:
+            return None
+        options = [
+            (key, CLARIFY_LABELS.get(key) or METRICS[key].name)
+            for key in plan.candidates
+            if key in CLARIFY_LABELS or key in METRICS
+        ]
+        if not options:
+            return None
+        entity = ENTITY_LABELS.get(plan.entity or "", plan.entity or "这个问题")
+        example = f"{question.strip()} {CLARIFY_HINTS.get(options[0][0], '')}".strip()
+        listing = "\n".join(
+            f"{index}. **{label}**" for index, (_, label) in enumerate(options, start=1)
+        )
+        return AgentResult(
+            intent="clarification",
+            title="需要确认口径",
+            answer=(
+                "### 需要确认口径\n\n"
+                f"你问的是「{entity}」，但没有指明要看哪一项。"
+                "请补充一句更具体的问题，或者直接回复序号：\n\n"
+                f"{listing}\n\n"
+                f"例如：「{example}」。"
+            ),
+            thinking=[],
+            facts={
+                "intent": "clarification",
+                "question": question,
+                "candidates": [key for key, _ in options],
+                "plan_confidence": plan.confidence,
+            },
+        )
+
+    def _resume_clarification(
+        self, question: str, history: list[dict[str, str]] | None
+    ) -> str | None:
+        """用户只回一个序号/租户名时，把上一轮的裸问题补全成可执行的问题。"""
+        if not history:
+            return None
+        current = question.strip()
+        previous, last_assistant = "", ""
+        for message in reversed(history):
+            role = message.get("role")
+            content = str(message.get("content") or "").strip()
+            if role == "assistant" and content and not last_assistant:
+                last_assistant = content
+                continue
+            if role != "user" or not content or content == current:
+                continue
+            previous = content
+            break
+        if not previous:
+            return None
+        match = re.fullmatch(r"([1-9])\s*[.、)）]?", current)
+        if match:
+            index = int(match.group(1))
+            if "需要确认租户" in last_assistant:
+                choices = tenant_choices()
+                if 1 <= index <= len(choices):
+                    return f"{previous} {choices[index - 1][0]}"
+                return None
+            plan = plan_question(previous)
+            if not plan.candidates or index > len(plan.candidates):
+                return None
+            key = plan.candidates[index - 1]
+            hint = CLARIFY_HINTS.get(key) or (METRICS[key].name if key in METRICS else "")
+            if not hint:
+                return None
+            return f"{previous} {hint}"
+        # 只回了一个租户名：补到上一轮问题上（仅当上一轮问的正是租户）。
+        tenant = resolve_tenant(current)
+        if (
+            tenant is not None
+            and "需要确认租户" in last_assistant
+            and resolve_tenant(previous) is None
+            and len(current) <= 12
+        ):
+            return f"{previous} {tenant.name or tenant.code}"
+        return None
+
     async def answer(
+        self,
+        question: str,
+        thinking_enabled: bool = False,
+        history: list[dict[str, str]] | None = None,
+        progress: Any = None,
+    ) -> AgentResult:
+        """对外入口：先出结论，再做数字回验（可按开关关闭）。"""
+        verifier.begin_evidence()
+        try:
+            resolved = self._resume_clarification(question, history) or question
+            result = await self._answer_once(resolved, thinking_enabled, history, progress)
+            return self._finalize_answer(result)
+        finally:
+            verifier.reset_evidence()
+
+    def _finalize_answer(self, result: AgentResult) -> AgentResult:
+        mode = str(getattr(self.config, "answer_verify", "annotate") or "off").lower()
+        facts = result.facts if isinstance(result.facts, dict) else {}
+        # 业务知识/会话记忆里的数字来自文档而不是查询结果，不做回验，避免噪声。
+        if mode != "off" and result.intent not in {"knowledge", "memory"}:
+            evidence = verifier.take_evidence() + [facts]
+            report = verifier.verify_answer(result.answer, evidence)
+            facts["verify"] = report.as_facts()
+            if mode == "annotate" and report.unverified:
+                result.answer = result.answer + report.annotation()
+        if bool(getattr(self.config, "answer_selfcheck", True)):
+            issues = selfcheck.run(result.answer, facts, result.intent)
+            if issues:
+                facts["selfcheck"] = [issue.as_facts() for issue in issues]
+                result.answer = result.answer + selfcheck.annotation(issues)
+        if bool(getattr(self.config, "agent_caliber_memory", True)) and result.intent not in {
+            "clarification",
+            "knowledge",
+            "memory",
+            "capability",
+            "tenants",
+            "identity",
+        }:
+            tenant = facts.get("tenant") if isinstance(facts.get("tenant"), dict) else {}
+            code = str(tenant.get("code") or "")
+            if not code:
+                conversation = facts.get("conversation")
+                if isinstance(conversation, dict):
+                    nested = conversation.get("tenant")
+                    if isinstance(nested, dict):
+                        code = str(nested.get("code") or "")
+            if not code:
+                guessed = resolve_tenant(str(facts.get("question") or ""))
+                code = guessed.code if guessed else ""
+            if code:
+                caliber.remember(
+                    code,
+                    caliber.topic_of(result.intent, str(facts.get("question") or "")),
+                    str(facts.get("question") or ""),
+                    result.answer,
+                )
+        return result
+
+    async def _answer_once(
         self,
         question: str,
         thinking_enabled: bool = False,
@@ -678,6 +885,9 @@ class EnergyAgent:
                     "source": "server/knowledge.py",
                 },
             )
+        clarification = self._clarification(plan, question, context)
+        if clarification is not None:
+            return clarification
         requested_tenant = resolve_tenant(question)
         if requested_tenant is None and intent in (
             DATA_INTENTS | {"data_quality", "unknown", "cold_station"}
@@ -686,6 +896,45 @@ class EnergyAgent:
         room_keyword = extract_room_keyword(question)
         if intent == "room_temp" and not room_keyword:
             room_keyword = context.room_keyword
+        # 计划阶段：先把“对象/时间/口径/候选表/验收标准”固定下来，再决定是否执行。
+        if bool(getattr(self.config, "agent_plan_stage", True)) and intent != "unknown":
+            plan_obj = build_plan(
+                question=question,
+                intent=intent,
+                tenant_name=(
+                    requested_tenant.name or requested_tenant.code
+                    if requested_tenant is not None
+                    else None
+                ),
+                object_hint=room_keyword,
+                time_range=range_label,
+                metric=plan.metric.name if plan.metric else "",
+                needs_tenant=intent in TENANT_REQUIRED_INTENTS,
+            )
+            if progress is not None:
+                await progress("调查计划：" + plan_obj.summary())
+            # 冷站类问题没写租户：先反问，不替用户猜客户。
+            if (
+                "tenant" in plan_obj.missing
+                and intent == "cold_station"
+                and bool(getattr(self.config, "agent_ask_tenant", True))
+                and requested_tenant is None
+                and not context.tenant
+            ):
+                choices = tenant_choices()
+                return AgentResult(
+                    intent="clarification",
+                    title="需要确认租户",
+                    answer=tenant_prompt(choices),
+                    thinking=thinking,
+                    facts={
+                        "intent": "clarification",
+                        "kind": "tenant",
+                        "question": question,
+                        "choices": [code for _, code in choices],
+                        "plan": plan_obj.as_facts(),
+                    },
+                )
         tenant_facts = self._tenant_facts(requested_tenant) if requested_tenant else None
         query_provider = self.provider
 
@@ -704,13 +953,40 @@ class EnergyAgent:
 
         # 固定模板只能回答“明确命中口径”的问题。一旦问题要求额外维度
         # （楼层/设备/类型/对比……），先把问题交给能自己选工具的调查循环。
+        resume_record: dict[str, Any] | None = None
+        if bool(getattr(self.config, "agent_resume", True)) and investigations.is_continue(
+            question
+        ):
+            code = (
+                requested_tenant.code
+                if requested_tenant
+                else (context.tenant.code if context.tenant else "")
+            )
+            resume_record = investigations.latest(code)
+            if resume_record is not None and requested_tenant is None:
+                # 续跑沿用上次调查的租户：会话数据源与上次不一致时，
+                # 否则会答成“当前会话没有 hengtong 的数据源”。
+                restored = resolve_tenant(str(resume_record.get("tenant_code") or ""))
+                if restored is not None:
+                    requested_tenant = restored
         loop_attempted = False
         if (
             self.config.agent_tool_loop
             and self.llm.configured
-            and self._should_use_tool_loop(question, plan, intent)
+            and (
+                resume_record is not None
+                or self._should_use_tool_loop(question, plan, intent)
+            )
         ):
             loop_attempted = True
+            # 续跑：用户说“继续/接着上次”时，把上次调查的事实包作为种子。
+            resume_seed: dict[str, Any] | None = None
+            if resume_record is not None:
+                resume_seed = investigations.seed(resume_record)
+                if progress is not None:
+                    await progress(
+                        "续跑上次调查：" + str(resume_record.get("question") or "")[:40]
+                    )
             investigation = await self._try_investigation(
                 question,
                 intent,
@@ -719,6 +995,7 @@ class EnergyAgent:
                 context,
                 progress=progress,
                 force=True,
+                seed_facts=resume_seed,
             )
             if investigation is not None:
                 return self._investigation_result(
@@ -2536,7 +2813,7 @@ class EnergyAgent:
     ) -> Any | None:
         if not self.config.agent_tool_loop and not force:
             return None
-        if intent == "unknown" and not should_investigate(question):
+        if intent == "unknown" and not should_investigate(question) and not seed_facts:
             return None
         if not force and intent not in ("unknown", "data_quality", "mysql"):
             return None
@@ -2618,6 +2895,41 @@ class EnergyAgent:
         facts["question"] = question
         if context.has_context:
             facts["conversation"] = context.as_facts()
+        facts["agent_steps"] = [
+            {
+                "tool": step.get("tool"),
+                "ok": step.get("ok"),
+                "rows": step.get("rows"),
+                "duration_ms": step.get("duration_ms"),
+            }
+            for step in (getattr(investigation, "steps", None) or [])
+        ]
+        verifier.add_evidence(
+            {
+                "steps": getattr(investigation, "steps", []) or [],
+                "facts": {
+                    key: value
+                    for key, value in investigation.facts.items()
+                    if key not in {"tool_calls", "sql_log"}
+                },
+            }
+        )
+        if bool(getattr(self.config, "agent_resume", True)):
+            tenant = facts.get("tenant") if isinstance(facts.get("tenant"), dict) else {}
+            record_id = investigations.save(
+                question=question,
+                tenant_code=str(tenant.get("code") or ""),
+                intent=intent,
+                facts={
+                    key: value
+                    for key, value in facts.items()
+                    if key not in {"agent_steps", "conversation"}
+                },
+                steps=getattr(investigation, "steps", []) or [],
+                answer=str(getattr(investigation, "answer", "") or "")[:800],
+            )
+            if record_id:
+                facts["investigation_id"] = record_id
         thinking = (
             [
                 "识别数据源与问题类型",

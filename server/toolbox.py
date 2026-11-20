@@ -20,13 +20,20 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from concepts import CONCEPTS
+import compute
+from config import settings as _settings
 from knowledge import MYSQL_TABLES, TABLES
+from schema_cache import SchemaCache, expand_terms
 from semantic import METRICS
+import spill
 from sqlguard import (
     QuerySource,
     ROW_LIMIT,
     SQLGuardError,
     TABLE_NAME_PATTERN,
+    algo_tables_in,
+    mentions_algorithm,
+    rewrite_or,
     validate_readonly_sql,
 )
 from tenants import TENANT_CATALOG
@@ -39,6 +46,31 @@ CODE_EXTS = (".py", ".md")
 MAX_CODE_LINES = 90
 MAX_SCHEMA_ROWS = 80
 TABLE_CACHE_SECONDS = 600
+
+# metric 工具结果缓存：同指标/同区间/同源在 TTL 内复用，避免“换个问法又打一遍库”。
+# 只缓存成功结果；键里包含库名与租户，天然隔离。
+METRIC_CACHE_TTL = max(0, int(getattr(_settings, "metric_cache_ttl_seconds", 120)))
+METRIC_CACHE_MAX = 400
+_metric_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_metric_cache_stats = {"hits": 0, "misses": 0}
+
+
+def clear_metric_cache() -> None:
+    _metric_cache.clear()
+    _metric_cache_stats["hits"] = 0
+    _metric_cache_stats["misses"] = 0
+
+
+def metric_cache_stats() -> dict[str, Any]:
+    total = _metric_cache_stats["hits"] + _metric_cache_stats["misses"]
+    return {
+        "enabled": METRIC_CACHE_TTL > 0,
+        "entries": len(_metric_cache),
+        "ttl_seconds": METRIC_CACHE_TTL,
+        "hits": _metric_cache_stats["hits"],
+        "misses": _metric_cache_stats["misses"],
+        "hit_rate": round(_metric_cache_stats["hits"] / total, 3) if total else 0.0,
+    }
 
 EXTRA_METRICS: dict[str, dict[str, str]] = {
     "floor_energy": {
@@ -98,6 +130,181 @@ EXTRA_METRICS: dict[str, dict[str, str]] = {
 }
 
 ProgressCallback = Callable[[str], Awaitable[None]]
+
+# 原生工具调用的 schema（JSON Schema）；与 execute() 的路由一一对应。
+# 有了它，模型参数由协议层校验，不再靠“猜 JSON 字段”。
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "metric",
+        "description": (
+            "查询已注册指标的固定口径。优先用它拿数字，需要其它维度再用 run_sql。"
+            "可选指标：energy_total / energy_trend / energy_ranking / control_success / "
+            "alarm_stats / room_temperature / device_count / meter_count / "
+            "cold_station_config / data_quality / space_energy / floor_energy / "
+            "device_readings / running_devices / cold_station_scop / cold_station_devices"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "metric": {"type": "string", "description": "指标 key"},
+                "start": {"type": "string", "description": "开始日期 YYYY-MM-DD"},
+                "end": {"type": "string", "description": "结束日期 YYYY-MM-DD"},
+                "keyword": {"type": "string", "description": "设备/空间关键词，可选"},
+                "point_codes": {"type": "string", "description": "点位编码，逗号分隔，可选"},
+                "hours": {"type": "integer", "description": "时间窗口小时数，可选"},
+                "min_ratio": {"type": "number", "description": "活跃占比阈值，可选"},
+            },
+            "required": ["metric"],
+        },
+    },
+    {
+        "name": "run_sql",
+        "description": (
+            "执行一条只读 SQL（SELECT/WITH/SHOW/DESC）。必须使用当前库全限定表名、"
+            "带 tenant_id 过滤和事实表时间过滤；最多返回 200 行。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "sql": {"type": "string", "description": "单条只读 SQL"},
+                "source": {"type": "string", "enum": ["doris", "mysql"]},
+            },
+            "required": ["sql"],
+        },
+    },
+    {
+        "name": "find_tables",
+        "description": "按关键词找表（精选知识库 + 真实库字段兜底）。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string"},
+                "source": {"type": "string", "enum": ["doris", "mysql"]},
+            },
+        },
+    },
+    {
+        "name": "search_columns",
+        "description": "在 information_schema 里按字段名/注释搜表和字段；不知道业务词落在哪张表时先用它。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "字段名或中文业务词"},
+                "source": {"type": "string", "enum": ["doris", "mysql"]},
+                "refresh": {"type": "boolean", "description": "强制重建 schema 快照"},
+            },
+            "required": ["keyword"],
+        },
+    },
+    {
+        "name": "describe_table",
+        "description": "看真实表结构（字段/类型/注释）。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "table": {"type": "string"},
+                "source": {"type": "string", "enum": ["doris", "mysql"]},
+            },
+            "required": ["table"],
+        },
+    },
+    {
+        "name": "table_profile",
+        "description": "表画像：行数、时间范围、租户覆盖；0 行表示未接入，不等于 0 值。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "table": {"type": "string"},
+                "source": {"type": "string", "enum": ["doris", "mysql"]},
+            },
+            "required": ["table"],
+        },
+    },
+    {
+        "name": "knowledge",
+        "description": "检索本地库表知识/指标口径/业务概念（不查库）。",
+        "input_schema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "read_code",
+        "description": "读项目代码/文档确认口径实现（白名单 server/ docs/）。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "path": {"type": "string", "description": "可选，限定文件"},
+            },
+        },
+    },
+    {
+        "name": "tenants",
+        "description": "租户与 MySQL/Doris 库映射。",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "spill_read",
+        "description": "分段读取 run_sql 落盘的超长结果（路径由 run_sql 返回）。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "run_sql_batch",
+        "description": (
+            "并发执行 2~4 条只读 SQL（按站/按指标扇出，比串行快）。"
+            "每条独立走只读校验，某条失败不影响其它条。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "enum": ["doris", "mysql"]},
+                "queries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string"},
+                            "sql": {"type": "string"},
+                        },
+                        "required": ["sql"],
+                    },
+                },
+            },
+            "required": ["queries"],
+        },
+    },
+    {
+        "name": "compute",
+        "description": (
+            "在最近一次查询结果（或带 sql 先取数）上求值，避免心算。"
+            "可用函数：sum/len/min/max/abs/round/sorted/any/all/float/int/mean/median/pct。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "expr": {"type": "string", "description": "Python 表达式，rows 为行列表"},
+                "sql": {"type": "string", "description": "可选，带了就先执行这条 SQL"},
+                "source": {"type": "string", "enum": ["doris", "mysql"]},
+            },
+            "required": ["expr"],
+        },
+    },
+]
+
+
+def tool_schemas() -> list[dict[str, Any]]:
+    """给原生工具调用用的 schema 副本，避免调用方改坏模块级常量。"""
+    return [dict(schema) for schema in TOOL_SCHEMAS]
 
 
 @dataclass
@@ -196,6 +403,9 @@ class AgentToolbox:
         "knowledge",
         "read_code",
         "tenants",
+        "spill_read",
+        "run_sql_batch",
+        "compute",
     )
 
     def __init__(
@@ -207,6 +417,7 @@ class AgentToolbox:
         progress: ProgressCallback | None = None,
         schema_cache: Any | None = None,
         sql_cache: Any | None = None,
+        question: str = "",
     ) -> None:
         self.sources = {source.key: source for source in sources}
         self.today = today
@@ -214,6 +425,11 @@ class AgentToolbox:
         self.progress = progress
         self.schema_cache = schema_cache
         self.sql_cache = sql_cache
+        # 用户要求：问题里没提"算法/预测/调度"等词时，不要碰 algo_* 表。
+        self.question = question
+        self.allow_algo_tables = mentions_algorithm(question)
+        self.spill_chars = max(int(getattr(_settings, "agent_spill_chars", 6000)), 0)
+        self._last_rows: list[dict[str, Any]] = []
         self._schema_tasks: dict[str, asyncio.Task[Any]] = {}
         self._table_cache: dict[str, tuple[float, list[str]]] = {}
         self._describe_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -275,6 +491,14 @@ class AgentToolbox:
    参数：{{"query":"energy_total","path":"server/providers.py 可选"}}
 9. tenants —— 租户与 MySQL/Doris 库映射。
    参数：{{}}
+10. spill_read —— 读取 run_sql 因过长而落盘的结果（分段）。
+   参数：{{"path":"/…/logs/spill/run_sql-….txt","offset":0,"limit":4000}}
+11. run_sql_batch —— 并发执行 2~4 条只读 SQL，用于“按站/按指标扇出”。
+   参数：{{"source":"doris","queries":[{{"label":"A站","sql":"SELECT ..."}},{{"label":"B站","sql":"..."}}]}}
+   每条都走同一套只读校验；某条失败不影响其它条，失败原因会写在结果里。
+12. compute —— 在最近一次查询结果（或指定 SQL）上做聚合/比率计算，别心算。
+   参数：{{"expr":"sum([r['energy_value'] for r in rows])","sql":"可选，带了就先跑这条 SQL"}}
+   可用函数：sum/len/min/max/abs/round/sorted/any/all/float/int/mean/median/pct。
 
 当前数据源：{sources}"""
 
@@ -305,6 +529,12 @@ class AgentToolbox:
                 outcome = self._read_code(payload)
             elif tool == "tenants":
                 outcome = self._tenants(payload)
+            elif tool == "spill_read":
+                outcome = self._spill_read(payload)
+            elif tool == "run_sql_batch":
+                outcome = await self._run_sql_batch(payload)
+            elif tool == "compute":
+                outcome = await self._compute(payload)
             else:
                 raise ToolboxError(
                     f"未知工具 {tool!r}；可用工具：{', '.join(self.TOOL_NAMES)}"
@@ -364,8 +594,13 @@ class AgentToolbox:
         raw_sql = args.get("sql") or args.get("query")
         if not isinstance(raw_sql, str) or not raw_sql.strip():
             raise ToolboxError("run_sql 需要 sql 参数")
+        # 模型常见的 `(col LIKE '%a%' OR col LIKE '%b%')` 先改写成 RLIKE/IN，
+        # 既不触发守卫拒绝，也省掉一轮"报错-重写"的往返。
+        rewritten_sql = rewrite_or(raw_sql)
+        or_rewritten = rewritten_sql != raw_sql
+        self._reject_algo(rewritten_sql)
         safe_sql = validate_readonly_sql(
-            raw_sql,
+            rewritten_sql,
             database=source.database,
             tenant_id=source.tenant_id,
             fact_tables=source.fact_tables,
@@ -380,6 +615,7 @@ class AgentToolbox:
             hit = self.sql_cache.get(cache_key)
             if hit is not None:
                 rows, age = hit
+                self._last_rows = list(rows)
                 return ToolOutcome(
                     tool="run_sql",
                     ok=True,
@@ -394,6 +630,7 @@ class AgentToolbox:
                         "row_count": len(rows),
                         "cached": True,
                         "cache_age_seconds": round(age, 1),
+                        "or_rewritten": or_rewritten,
                     },
                     rows=rows,
                 )
@@ -403,7 +640,23 @@ class AgentToolbox:
         )
         if cache_key is not None:
             self.sql_cache.put(cache_key, rows)
-        summary = f"{len(rows)} 行\n" + _rows_to_text(rows, limit=20)
+        self._last_rows = list(rows)
+        prefix = "（已把 OR 改写成 IN/RLIKE 后执行）\n" if or_rewritten else ""
+        full_text = _rows_to_text(rows, limit=max(len(rows), 1))
+        spill_path = ""
+        if self.spill_chars and len(full_text) > self.spill_chars:
+            try:
+                spill_path = str(spill.store(full_text, kind="run_sql"))
+            except OSError as exc:  # noqa: BLE001 - 落盘失败就退回截断，不影响查询
+                logger.warning("spill store failed: %s", exc)
+        if spill_path:
+            summary = (
+                f"{prefix}{len(rows)} 行（完整结果已落盘：{spill_path}；"
+                "用 spill_read 按 offset/limit 分段读取）\n"
+                + _rows_to_text(rows, limit=5)
+            )
+        else:
+            summary = f"{prefix}{len(rows)} 行\n" + _rows_to_text(rows, limit=20)
         return ToolOutcome(
             tool="run_sql",
             ok=True,
@@ -414,6 +667,8 @@ class AgentToolbox:
                 "sql": safe_sql,
                 "row_count": len(rows),
                 "cached": False,
+                "or_rewritten": or_rewritten,
+                "spill_path": spill_path or None,
             },
             rows=rows,
         )
@@ -441,6 +696,130 @@ class AgentToolbox:
         self._table_cache[source.key] = (now, names)
         return names
 
+    async def _run_sql_batch(self, args: dict[str, Any]) -> ToolOutcome:
+        """并发执行多条只读 SQL（按站/按指标扇出，避免串行等待）。"""
+        queries = args.get("queries")
+        if not isinstance(queries, list) or not queries:
+            raise ToolboxError(
+                'run_sql_batch 需要 queries 数组，例如 {"queries":[{"label":"A站","sql":"SELECT ..."}]}'
+            )
+        if len(queries) > 4:
+            raise ToolboxError("run_sql_batch 一次最多 4 条（并发打库要克制）")
+        source = str(args.get("source") or "").strip() or None
+        prepared: list[tuple[str, str]] = []
+        for index, item in enumerate(queries, start=1):
+            if not isinstance(item, dict):
+                raise ToolboxError(f"第 {index} 条参数不是对象")
+            sql = str(item.get("sql") or "").strip()
+            if not sql:
+                raise ToolboxError(f"第 {index} 条 SQL 为空")
+            prepared.append((str(item.get("label") or f"查询{index}"), sql))
+        outcomes = await asyncio.gather(
+            *(
+                self._run_sql({"source": source, "sql": sql})
+                for _, sql in prepared
+            ),
+            return_exceptions=True,
+        )
+        blocks: list[str] = []
+        failures: list[str] = []
+        total_rows = 0
+        for (label, _), outcome in zip(prepared, outcomes):
+            if isinstance(outcome, BaseException):
+                failures.append(f"{label}: {outcome}")
+                blocks.append(f"### {label}\n失败：{outcome}")
+                continue
+            rows = (outcome.facts or {}).get("row_count") or 0
+            total_rows += rows
+            blocks.append(f"### {label}（{rows} 行）\n{outcome.summary}")
+        summary = "\n\n".join(blocks)
+        if failures:
+            summary = (
+                f"{len(prepared) - len(failures)}/{len(prepared)} 条成功；"
+                f"失败：{'；'.join(failures)}\n\n" + summary
+            )
+        return ToolOutcome(
+            tool="run_sql_batch",
+            ok=not failures,
+            error="；".join(failures),
+            summary=summary,
+            facts={"queries": len(prepared), "failed": len(failures), "row_count": total_rows},
+        )
+
+    async def _compute(self, args: dict[str, Any]) -> ToolOutcome:
+        """在最近一次查询结果（或指定 SQL 的结果）上求值，避免模型心算。"""
+        expr = str(args.get("expr") or "").strip()
+        if not expr:
+            raise ToolboxError(
+                "compute 需要 expr，例如 sum([r['energy_value'] for r in rows])"
+            )
+        sql = str(args.get("sql") or "").strip()
+        rows: list[dict[str, Any]]
+        if sql:
+            outcome = await self._run_sql(
+                {"source": args.get("source"), "sql": sql}
+            )
+            if not outcome.ok:
+                raise ToolboxError(f"compute 取数失败：{outcome.error}")
+            rows = list(outcome.rows or [])
+        else:
+            rows = list(self._last_rows or [])
+        if not rows:
+            raise ToolboxError(
+                "没有可计算的数据：先用 run_sql 取数，或在 compute 里带 sql 参数"
+            )
+        try:
+            value = compute.evaluate(expr, rows)
+        except compute.ComputeError as exc:
+            raise ToolboxError(f"compute 表达式错误：{exc}") from exc
+        rendered = repr(value)
+        if len(rendered) > 1500:
+            rendered = rendered[:1500] + "…"
+        return ToolOutcome(
+            tool="compute",
+            ok=True,
+            summary=(
+                f"计算结果：{rendered}\n表达式：{expr}\n数据行数：{len(rows)}"
+            ),
+            facts={"expr": expr, "rows": len(rows)},
+        )
+
+    def _spill_read(self, args: dict[str, Any]) -> ToolOutcome:
+        """分段读取溢出的查询结果。"""
+        path = str(args.get("path") or "").strip()
+        if not path:
+            raise ToolboxError("spill_read 需要 path（run_sql 返回的落盘路径）")
+        offset = int(args.get("offset") or 0)
+        limit = min(max(int(args.get("limit") or 4000), 200), 12000)
+        try:
+            text, total = spill.read(path, offset=offset, limit=limit)
+        except (OSError, ValueError) as exc:
+            raise ToolboxError(f"spill_read 失败：{exc}") from exc
+        end = offset + len(text)
+        return ToolOutcome(
+            tool="spill_read",
+            ok=True,
+            summary=(
+                f"片段 {offset}-{end} / 共 {total} 字符：\n{text}"
+                if end < total
+                else f"片段 {offset}-{end}（已到末尾，共 {total} 字符）：\n{text}"
+            ),
+            facts={"path": path, "offset": offset, "total": total},
+        )
+
+    def _reject_algo(self, text: str) -> None:
+        """问题没提"算法"时，禁止碰 algo_* 表（用户明确要求）。"""
+        if self.allow_algo_tables:
+            return
+        found = algo_tables_in(text)
+        if not found:
+            return
+        raise ToolboxError(
+            f"问题里没有提到“算法/预测/调度”，不要查 {', '.join(found)} 这类算法表；"
+            "请改用业务表（dm_* / dim_* / dwr_* / eo_*）并从原始计量数据计算。"
+            "确实要看算法结果时，请在问题里写明“算法”。"
+        )
+
     async def _find_tables(self, args: dict[str, Any]) -> ToolOutcome:
         keyword = str(args.get("keyword") or "").strip().lower()
         source_keys = (
@@ -460,6 +839,8 @@ class AgentToolbox:
                 if snapshot is not None
                 else await self._table_names(source)
             )
+            if not self.allow_algo_tables:
+                names = [name for name in names if not name.lower().startswith("algo_")]
             catalog = TABLES if key == "doris" else MYSQL_TABLES
             matches = []
             for name in names:
@@ -568,15 +949,23 @@ class AgentToolbox:
         if snapshot is not None:
             return snapshot.search(tokens)
         self._warm_schema(source)
+        # 没有快照时仍尽量用同义词扩展，避免中文业务词在英文字段名上搜不到。
+        expanded = [
+            term
+            for term in sorted(expand_terms(tokens))
+            if re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fff]{1,40}", term)
+        ][:8] or tokens
         # 用 INSTR 而不是 LIKE '%kw%'：Archery 的 %s 绑定会把 "%s..." 误当占位符。
-        conditions = " OR ".join(
-            f"INSTR(COLUMN_NAME, '{token}') > 0 OR INSTR(COLUMN_COMMENT, '{token}') > 0"
-            for token in tokens
-        )
+        # 用 GREATEST 聚合命中，避免 OR（守卫和 Archery 都拒绝含 OR 的语句）；
+        # COALESCE 兜住 NULL 注释，否则 GREATEST 会整体变 NULL 而漏行。
+        checks = [
+            f"COALESCE(INSTR(COLUMN_NAME, '{token}'), 0)" for token in expanded
+        ] + [f"COALESCE(INSTR(COLUMN_COMMENT, '{token}'), 0)" for token in expanded]
         sql = (
             "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLUMN_COMMENT "
             f"FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '{source.database}' "
-            f"AND ({conditions}) ORDER BY TABLE_NAME, ORDINAL_POSITION LIMIT 100"
+            f"AND GREATEST({', '.join(checks)}) > 0 "
+            "ORDER BY TABLE_NAME, ORDINAL_POSITION LIMIT 100"
         )
         return await source.provider.ad_hoc_query(sql, limit=100)
 
@@ -612,6 +1001,12 @@ class AgentToolbox:
             except Exception as exc:  # noqa: BLE001 - 元数据查询失败要反馈给模型
                 lines.append(f"[{source.key}/{source.database}] 元数据查询失败：{exc}")
                 continue
+            if not self.allow_algo_tables:
+                rows = [
+                    row
+                    for row in rows
+                    if not str(row.get("TABLE_NAME") or "").lower().startswith("algo_")
+                ]
             if not rows:
                 lines.append(
                     f"[{source.key}/{source.database}] 字段名/注释没有匹配 {'/'.join(safe)}"
@@ -646,6 +1041,7 @@ class AgentToolbox:
         table = str(args.get("table") or "").strip()
         if not TABLE_NAME_PATTERN.match(table):
             raise ToolboxError("describe_table 需要合法的表名")
+        self._reject_algo(table)
         source = self.source(args.get("source"))
         cache_key = (source.key, table)
         rows = self._describe_cache.get(cache_key)
@@ -717,6 +1113,7 @@ class AgentToolbox:
         table = str(args.get("table") or "").strip()
         if not TABLE_NAME_PATTERN.match(table):
             raise ToolboxError("table_profile 需要合法的表名")
+        self._reject_algo(table)
         source = self.source(args.get("source"))
         cache_key = (source.key, table)
         cached = self._profile_cache.get(cache_key)
@@ -1133,7 +1530,60 @@ class AgentToolbox:
             rows=rows,
         )
 
+    def _metric_cache_key(self, name: str, args: dict[str, Any]) -> str | None:
+        if METRIC_CACHE_TTL <= 0 or not name:
+            return None
+        payload = {
+            "metric": name,
+            "start": str(args.get("start") or ""),
+            "end": str(args.get("end") or ""),
+            "keyword": str(args.get("keyword") or ""),
+            "point_codes": str(args.get("point_codes") or ""),
+            "hours": str(args.get("hours") or ""),
+            "min_ratio": str(args.get("min_ratio") or ""),
+            "sources": sorted(
+                f"{key}:{source.database}:{source.tenant_id}"
+                for key, source in self.sources.items()
+            ),
+            "today": self.today.isoformat(),
+        }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+
     async def _metric(self, args: dict[str, Any]) -> ToolOutcome:
+        """带短期缓存的指标查询；不同库/租户/区间不会互相命中。"""
+        name = str(args.get("metric") or "").strip()
+        key = self._metric_cache_key(name, args)
+        if key is not None:
+            hit = _metric_cache.get(key)
+            if hit is not None and time.time() - hit[0] < METRIC_CACHE_TTL:
+                age = time.time() - hit[0]
+                _metric_cache_stats["hits"] += 1
+                facts = dict(hit[1]["facts"])
+                facts["cached"] = True
+                facts["cache_age_seconds"] = round(age, 1)
+                return ToolOutcome(
+                    tool="metric",
+                    ok=True,
+                    summary=f"{hit[1]['summary']}\n（指标缓存命中，{age:.0f}s 前的结果）",
+                    facts=facts,
+                    rows=list(hit[1]["rows"]),
+                )
+            _metric_cache_stats["misses"] += 1
+        outcome = await self._metric_uncached(args)
+        if key is not None and outcome.ok:
+            _metric_cache[key] = (
+                time.time(),
+                {
+                    "summary": outcome.summary,
+                    "facts": dict(outcome.facts),
+                    "rows": list(outcome.rows),
+                },
+            )
+            while len(_metric_cache) > METRIC_CACHE_MAX:
+                _metric_cache.pop(next(iter(_metric_cache)))
+        return outcome
+
+    async def _metric_uncached(self, args: dict[str, Any]) -> ToolOutcome:
         name = str(args.get("metric") or "").strip()
         metric = METRICS.get(name)
         if metric is None and name not in {

@@ -39,7 +39,9 @@ class SearchColumnsTest(unittest.IsolatedAsyncioTestCase):
             provider=provider,
             schema_text="",
         )
-        box = AgentToolbox(sources=[source], today=date(2026, 11, 19))
+        box = AgentToolbox(
+            sources=[source], today=date(2026, 11, 19), question="算法 SCOP 字段"
+        )
         outcome = await box.execute("search_columns", {"keyword": "SCOP"})
         self.assertTrue(outcome.ok)
         self.assertIn("algo_overview_kpi.system_scop", outcome.summary)

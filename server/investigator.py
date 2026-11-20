@@ -24,6 +24,7 @@ MYSQL_FACT_TABLES，老调用方和单测不需要改。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -32,6 +33,9 @@ from datetime import date
 from typing import Any
 
 from config import Settings
+import caliber
+import compaction
+import skills
 from knowledge import MYSQL_TABLES, TABLES
 from llm import LLMClient
 from sqlguard import (
@@ -45,7 +49,7 @@ from sqlguard import (
     validate_readonly_sql,
 )
 from caches import SCHEMA_CACHE, SQL_CACHE
-from toolbox import AgentToolbox, ProgressCallback
+from toolbox import AgentToolbox, ProgressCallback, tool_schemas
 
 logger = logging.getLogger("energy-investigator")
 
@@ -56,6 +60,8 @@ SOFT_STEPS = 8
 DISCOVERY_TOOLS = {"search_columns", "table_profile"}
 QUERY_TIMEOUT_SECONDS = 60
 OBSERVATION_BUDGET = 16000
+# 超预算时给“最早的结论”预留的字符数（表结构/口径通常在第 1~2 步确定）。
+OBSERVATION_HEAD_BUDGET = 1600
 
 __all__ = [
     "DataInvestigator",
@@ -74,6 +80,8 @@ class Investigation:
     facts: dict[str, Any] = field(default_factory=dict)
     sql_log: list[dict[str, Any]] = field(default_factory=list)
     tool_log: list[dict[str, Any]] = field(default_factory=list)
+    # 每步明细：tool/args/ok/rows/duration_ms/summary，供数字回验与 trace 使用。
+    steps: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _schema_text(database: str) -> str:
@@ -237,6 +245,7 @@ class DataInvestigator:
         default_key = default_source or sources[0].key
         if default_key not in source_map:
             default_key = sources[0].key
+        extra = self._prompt_extra(question, tenant_facts)
 
         toolbox = AgentToolbox(
             sources=sources,
@@ -245,8 +254,22 @@ class DataInvestigator:
             progress=progress,
             schema_cache=SCHEMA_CACHE,
             sql_cache=SQL_CACHE,
+            question=question,
         )
-        system = self._system_prompt(sources, default_key, toolbox)
+        if self._native_enabled():
+            try:
+                return await self._investigate_native(
+                    question,
+                    sources,
+                    default_key,
+                    toolbox,
+                    context_facts=context_facts,
+                    seed_facts=seed_facts,
+                    extra=extra,
+                )
+            except Exception as exc:  # noqa: BLE001 - 原生协议异常时回退 JSON 协议
+                logger.warning("native tool loop failed, falling back: %s", exc)
+        system = self._system_prompt(sources, default_key, toolbox, extra=extra)
         observations: list[dict[str, Any]] = []
         seen_calls: dict[str, int] = {}
         parse_failures = 0
@@ -516,7 +539,22 @@ class DataInvestigator:
         sources: list[QuerySource],
         default_source: str,
         toolbox: AgentToolbox,
+        *,
+        native: bool = False,
+        extra: str = "",
     ) -> str:
+        protocol = (
+            "你可以直接调用工具（原生 function calling）：一次可以并行调用一个或多个工具；"
+            "拿到工具结果后判断是否还需要继续，最后直接输出 Markdown 结论，不要再输出 JSON。"
+            "如果问题只要一个已注册指标的数字（总用电/趋势/排名/计数/告警），"
+            "调用一次 metric 拿到结果就直接回答，不要再做额外的探索性查询。"
+            if native
+            else '只允许输出以下两种 JSON 之一，不要输出其它文字：\n'
+            '{"action":"tool","tool":"metric|run_sql|run_sql_batch|compute|spill_read|'
+            'find_tables|search_columns|describe_table|table_profile|knowledge|'
+            'read_code|tenants","args":{...}}\n'
+            '{"action":"final","answer":"Markdown 格式的最终结论"}'
+        )
         blocks: list[str] = []
         for source in sources:
             tenant_rule = (
@@ -604,8 +642,8 @@ class DataInvestigator:
 - MySQL eo_devices 与 Doris dim_eo_d_device 是两套台账，可以交叉核对数量。
 - dwi_eo_d_point_data 没有 tenant_id/project_id，直接 run_sql 会被校验拒绝；
   设备点位请用 metric=device_readings（服务端已按租户筛 device_id 再关联）。
-- 冷站 SCOP 不在冷站配置表里：先 search_columns 'SCOP 能效'，再查
-  algo_overview_kpi.system_scop / dm_eo_e_meter_di 的 energy_type='cold'；
+- 冷站 SCOP 不在冷站配置表里：按“技能：冷站 SCOP 分析”的口径，
+  用 dm_eo_e_meter_di / dm_eo_e_meter_hi 的 energy_type IN ('cold','electric') 计算；
   某张表 0 行只能说明该表未接入，不能推断“没有冷量计”。
 
 final 的回答格式（Markdown）：
@@ -618,13 +656,19 @@ final 的回答格式（Markdown）：
 ### 未能回答的部分
 只有在确实缺数据/缺口径时写；没有就省略这一节。
 
-只允许输出以下两种 JSON 之一，不要输出其它文字：
-{{"action":"tool","tool":"metric|run_sql|find_tables|search_columns|describe_table|table_profile|knowledge|read_code|tenants","args":{{...}}}}
-{{"action":"final","answer":"Markdown 格式的最终结论"}}
+{protocol}
 
 SQL 规则（会被程序强制校验，违反会直接失败）：
 - 只允许 SELECT / WITH / SHOW / DESC，单语句，禁止注释和任何写操作。
-- 不要使用 OR / UNION（会被直接拒绝）；条件之间用 AND，多值匹配用 IN (...) 或 RLIKE 'a|b'。
+- Archery 不支持 `WITH`/CTE（会报“不支持的查询语法类型”），一律改写成子查询 `SELECT ... FROM (SELECT ...) t`。
+- 禁止 OR / UNION（守卫会直接拒绝，Archery 也不允许）。多值等值用 `col IN ('a','b')`；
+  同列模糊匹配用 `col RLIKE '35|36'`；不同列的条件必须拆成多次查询。
+  不要写 `(name LIKE '%35%' OR name LIKE '%36%')` 这种形态。
+- 问题里没有“算法/预测/调度/排期/优化/模型/基线/节能率”这些词时，**不要查任何 algo_* 表**
+  （`algo_overview_kpi`、`algo_intraday_cop_compare`、`algo_intraday_opt_kpi`、`algo_load_forecast_intraday` 等）；
+  这些是算法结果表，大多为空。请用业务表（`dm_*`/`dim_*`/`dwr_*`/`dwi_*`/`eo_*`）从原始计量数据算。
+  用户要看算法结果时会在问题里写明“算法”。
+- 需要"两个楼层/两台设备"时，优先一条 `col IN (...)` 或 `col RLIKE 'a|b'` 查完，再在结论里分开写。
 - SELECT 必须使用当前数据源数据库的全限定表名，例如 {sources[0].database}.table_name。
 - 有 tenant_id 列的数据源必须带 tenant_id = 当前租户；MySQL 的 eo_ticket 没有 tenant_id，不要因此拒绝。
 - 事实表必须带时间过滤（Doris: data_time/create_time/alarm_time/reading_time；MySQL: alarm_time/reading_time/create_time/exec_time/created_at 等）。
@@ -633,7 +677,188 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
 - MySQL 很多表有 deleted 字段，业务明细优先加 deleted = 0；以字段注释为准。
 - Doris 的 dm_eo_s_space_di 同一天同一空间可能有多行重复，不能直接 SUM；
   dwr_eo_energy_meter_wide / dwi_eo_energy_usage 是当日快照，不能当历史趋势。
-- 设备点位 dwi_eo_d_point_data 没有 tenant_id/project_id，必须先用 dim_eo_d_device 按租户筛出 device_id。"""
+- 设备点位 dwi_eo_d_point_data 没有 tenant_id/project_id，必须先用 dim_eo_d_device 按租户筛出 device_id。
+
+{extra}"""
+
+    def _prompt_extra(self, question: str, tenant_facts: dict[str, Any] | None) -> str:
+        """按问题加载技能说明 + 该租户上次结论（口径记忆）。"""
+        blocks: list[str] = []
+        if getattr(self.config, "agent_skills", True):
+            text = skills.prompt_for(question)
+            if text:
+                blocks.append(text)
+        if getattr(self.config, "agent_caliber_memory", True):
+            code = str((tenant_facts or {}).get("code") or "")
+            if code:
+                memory_text = caliber.describe(code)
+                if memory_text:
+                    blocks.append(memory_text)
+        return "\n".join(blocks)
+
+    def _native_enabled(self) -> bool:
+        """原生工具调用需要：开关打开 + 当前协议支持 tools。"""
+        if not getattr(self.config, "agent_native_tools", False):
+            return False
+        return getattr(self.llm, "protocol", "") == "anthropic"
+
+    async def _investigate_native(
+        self,
+        question: str,
+        sources: list[QuerySource],
+        default_source: str,
+        toolbox: AgentToolbox,
+        *,
+        context_facts: dict[str, Any] | None,
+        seed_facts: dict[str, Any] | None,
+        extra: str = "",
+    ) -> Investigation | None:
+        """原生 tool calling 循环：messages 里带 tool_use/tool_result，可并行调工具。"""
+        system = self._system_prompt(
+            sources, default_source, toolbox, native=True, extra=extra
+        )
+        source_lines = "\n".join(
+            f"- {source.key}: {source.label} / {source.database}" for source in sources
+        )
+        first = (
+            f"用户问题：{question}\n\n"
+            f"可用数据源：\n{source_lines}\n默认数据源：{default_source}\n"
+            f"同一会话上下文（可能为空；可参考上一轮结论，但不能复用上一轮数字）：\n"
+            f"{json.dumps(context_facts or {}, ensure_ascii=False)[:2000]}"
+        )
+        if seed_facts:
+            first += (
+                "\n\n固定模板已经算出的结果（可直接使用，但不足以回答时继续查）：\n"
+                + _compact_json(seed_facts, 2000)
+            )
+        messages: list[dict[str, Any]] = [{"role": "user", "content": first}]
+        observations: list[dict[str, Any]] = []
+
+        for step in range(1, self.max_steps + 1):
+            turn = await self.llm.chat(
+                system,
+                messages,
+                tools=tool_schemas(),
+                max_tokens=3000,
+                temperature=0,
+            )
+            if not turn.tool_calls:
+                if turn.text:
+                    return self._finish(turn.text, sources, observations, toolbox)
+                break
+
+            assistant_blocks: list[dict[str, Any]] = []
+            if turn.text:
+                assistant_blocks.append({"type": "text", "text": turn.text})
+            for call in turn.tool_calls:
+                assistant_blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": call.input,
+                    }
+                )
+            messages.append({"role": "assistant", "content": assistant_blocks})
+
+            # 同一步里的多个工具并行执行：对比类问题不再串行等待。
+            outcomes = await asyncio.gather(
+                *(toolbox.execute(call.name, call.input) for call in turn.tool_calls),
+                return_exceptions=True,
+            )
+            result_blocks: list[dict[str, Any]] = []
+            for call, outcome in zip(turn.tool_calls, outcomes):
+                if isinstance(outcome, BaseException):
+                    logger.warning("tool %s failed: %s", call.name, outcome)
+                    observations.append(
+                        {
+                            "step": step,
+                            "tool": call.name,
+                            "args": call.input,
+                            "ok": False,
+                            "error": str(outcome),
+                        }
+                    )
+                    result_blocks.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": call.id,
+                            "content": f"工具执行失败：{outcome}",
+                            "is_error": True,
+                        }
+                    )
+                    continue
+                observations.append(
+                    {
+                        "step": step,
+                        "tool": outcome.tool,
+                        "args": call.input,
+                        "ok": outcome.ok,
+                        "summary": outcome.summary,
+                        "error": outcome.error,
+                        "facts": outcome.facts,
+                        "rows": outcome.rows,
+                    }
+                )
+                content = outcome.summary if outcome.ok else f"错误：{outcome.error}"
+                result_blocks.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call.id,
+                        "content": content[:6000],
+                        "is_error": not outcome.ok,
+                    }
+                )
+            messages.append({"role": "user", "content": result_blocks})
+            messages = self._compact_native_messages(messages)
+
+        # 步数用尽：要求模型基于已有结果直接收口（不再给工具）。
+        try:
+            final = await self.llm.chat(
+                system,
+                messages
+                + [
+                    {
+                        "role": "user",
+                        "content": "已经达到工具调用步数上限，请不要再调用工具，"
+                        "直接基于已有结果输出 Markdown 结论。",
+                    }
+                ],
+                max_tokens=2500,
+                temperature=0,
+            )
+            if final.text:
+                return self._finish(final.text, sources, observations, toolbox)
+        except Exception as exc:  # noqa: BLE001 - 收口失败走确定性兜底
+            logger.warning("native final turn failed: %s", exc)
+        fallback = self._observations_answer(observations)
+        return self._finish(fallback, sources, observations, toolbox) if fallback else None
+
+    @staticmethod
+    def _compact_native_messages(
+        messages: list[dict[str, Any]],
+        *,
+        keep_recent_results: int = 6,
+        result_chars: int = 1200,
+    ) -> list[dict[str, Any]]:
+        """压缩较早的 tool_result 内容，保留最近几条原文。
+
+        只改内容不改结构：tool_use_id 配对保持有效，API 不会因为历史被裁剪而报错。
+        """
+        blocks: list[dict[str, Any]] = []
+        for message in messages:
+            content = message.get("content")
+            if message.get("role") != "user" or not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    blocks.append(block)
+        older = blocks[:-keep_recent_results] if keep_recent_results else blocks
+        for block in older:
+            text = str(block.get("content") or "")
+            if len(text) > result_chars:
+                block["content"] = text[:result_chars] + "\n…（较早结果已压缩）"
+        return messages
 
     def _user_prompt(
         self,
@@ -647,7 +872,12 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
         force_final: bool = False,
     ) -> str:
         context = json.dumps(context_facts or {}, ensure_ascii=False)[:3000]
-        observation_text = self._render_observations(observations)
+        observation_text = self._render_observations(
+            compaction.compact_observations(
+                observations,
+                keep_recent=int(getattr(self.config, "agent_observation_window", 6)),
+            )
+        )
         final_rule = (
             "已经达到工具调用步数上限，请不要再调用工具，直接基于已有观察输出 final。"
             if force_final
@@ -689,9 +919,19 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
                     summary = summary[:3500] + "\n…（结果已截断）"
                 rendered.append(header + "\n" + summary)
         text = "\n\n".join(rendered)
-        if len(text) > OBSERVATION_BUDGET:
-            text = "（更早的观察已省略）\n\n" + text[-OBSERVATION_BUDGET:]
-        return text
+        if len(text) <= OBSERVATION_BUDGET:
+            return text
+        # 超预算时保“头 + 尾”：头部通常是最早确认的表结构/口径结论，
+        # 尾部是最新结果。只砍中间重复查询，避免模型因为“忘了表结构”而重查。
+        head = "\n\n".join(rendered[:2])[:OBSERVATION_HEAD_BUDGET]
+        tail_budget = max(1000, OBSERVATION_BUDGET - len(head) - 120)
+        tail = text[-tail_budget:]
+        return (
+            "（观察较多，中间部分已压缩：保留最早 2 条结论与最近结果）\n\n"
+            + head
+            + "\n\n…（中间观察已省略）\n\n"
+            + tail
+        )
 
     def _finish(
         self,
@@ -777,6 +1017,21 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
             }
             for item in observations
         ]
+        steps = [
+            {
+                "tool": item.get("tool"),
+                "args": item.get("args") or {},
+                "ok": item.get("ok") is not False,
+                "error": item.get("error"),
+                "rows": (item.get("facts") or {}).get("row_count"),
+                "duration_ms": (item.get("facts") or {}).get("duration_ms"),
+                "summary": item.get("summary"),
+                "facts": item.get("facts") or {},
+                "data": item.get("rows"),
+            }
+            for item in observations
+            if item.get("tool") not in {"protocol", "seed"}
+        ]
         return Investigation(
             answer=answer,
             facts={
@@ -798,4 +1053,5 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
             },
             sql_log=sql_log,
             tool_log=tool_log,
+            steps=steps,
         )
