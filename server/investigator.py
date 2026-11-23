@@ -35,6 +35,7 @@ from typing import Any
 from config import Settings
 import caliber
 import compaction
+import feedback
 import skills
 from knowledge import MYSQL_TABLES, TABLES
 from llm import LLMClient
@@ -694,6 +695,10 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
                 memory_text = caliber.describe(code)
                 if memory_text:
                     blocks.append(memory_text)
+        # 用户对历史回答的差评：让调查循环避开被指出的错误。
+        hint = feedback.current_hint()
+        if hint:
+            blocks.append(hint)
         return "\n".join(blocks)
 
     def _native_enabled(self) -> bool:

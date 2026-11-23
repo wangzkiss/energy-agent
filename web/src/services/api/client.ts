@@ -144,7 +144,8 @@ const hasFile = (body: CreateMessageRequest) =>
 export async function* streamMessage(
   apiKey: string,
   body: CreateMessageRequest,
-  signal: AbortSignal
+  signal: AbortSignal,
+  sessionId?: string
 ): AsyncGenerator<MessageStreamEvent> {
   const response = await request(`${ANTHROPIC_BASE_URL}/messages`, {
     method: 'POST',
@@ -152,6 +153,8 @@ export async function* streamMessage(
       ...anthropicHeaders(apiKey, hasFile(body)),
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
+      // BFF 用会话 ID 关联反馈：同一会话的差评会注入后续回答。
+      ...(sessionId ? { 'x-chat-session': sessionId } : {}),
     },
     body: JSON.stringify({ ...body, stream: true }),
     signal,
@@ -186,4 +189,98 @@ export async function* streamMessage(
   }
   // 服务端没有提供错误内容时保持为空，不推测断流原因。
   throw new ApiError('interrupted', '')
+}
+
+/** 回答评价：up = 满意，down = 不满意 */
+export type FeedbackRating = 'up' | 'down'
+
+export type FeedbackItem = {
+  sessionId: string
+  messageId: string
+  rating: FeedbackRating
+  comment: string
+  createdAt: number
+  updatedAt: number
+}
+
+type FeedbackWireItem = {
+  session_id: string
+  message_id: string
+  rating: FeedbackRating
+  comment?: string
+  created_at?: number
+  updated_at?: number
+}
+
+const toFeedbackItem = (wire: FeedbackWireItem): FeedbackItem => ({
+  sessionId: wire.session_id,
+  messageId: wire.message_id,
+  rating: wire.rating,
+  comment: wire.comment ?? '',
+  createdAt: wire.created_at ?? 0,
+  updatedAt: wire.updated_at ?? 0,
+})
+
+const feedbackHeaders = (apiKey: string): Record<string, string> => ({
+  'Content-Type': 'application/json',
+  ...(apiKey ? { 'x-api-key': apiKey } : {}),
+})
+
+export type PutFeedbackInput = {
+  sessionId: string
+  messageId: string
+  rating: FeedbackRating
+  comment?: string
+  question?: string
+  answer?: string
+}
+
+/** POST /feedback：记录或更新一条评价（同一 message 以最后一次为准）。 */
+export const putFeedback = async (
+  apiKey: string,
+  input: PutFeedbackInput,
+  signal?: AbortSignal
+): Promise<FeedbackItem> => {
+  const response = await request(`${API_ORIGIN}/feedback`, {
+    method: 'POST',
+    headers: feedbackHeaders(apiKey),
+    body: JSON.stringify({
+      session_id: input.sessionId,
+      message_id: input.messageId,
+      rating: input.rating,
+      comment: input.comment ?? '',
+      question: input.question ?? '',
+      answer: input.answer ?? '',
+    }),
+    signal,
+  })
+  const body = (await response.json()) as { item: FeedbackWireItem }
+  return toFeedbackItem(body.item)
+}
+
+/** GET /feedback?session_id=…：读取会话内的全部评价。 */
+export const fetchFeedback = async (
+  apiKey: string,
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<FeedbackItem[]> => {
+  const response = await request(
+    `${API_ORIGIN}/feedback?session_id=${encodeURIComponent(sessionId)}`,
+    { headers: feedbackHeaders(apiKey), signal }
+  )
+  const body = (await response.json()) as { items?: FeedbackWireItem[] }
+  return (body.items ?? []).map(toFeedbackItem)
+}
+
+/** DELETE /feedback：撤销一条评价。 */
+export const deleteFeedback = async (
+  apiKey: string,
+  sessionId: string,
+  messageId: string,
+  signal?: AbortSignal
+): Promise<void> => {
+  await request(
+    `${API_ORIGIN}/feedback?session_id=${encodeURIComponent(sessionId)}&message_id=${encodeURIComponent(messageId)}`,
+    { method: 'DELETE', headers: feedbackHeaders(apiKey), signal }
+  )
 }

@@ -1000,7 +1000,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             tools: serverTools(),
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
           },
-          controller.signal
+          controller.signal,
+          sessionId
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {

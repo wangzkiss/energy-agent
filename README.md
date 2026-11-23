@@ -46,6 +46,16 @@ BFF server (8088)
 
 语义层先用可测试的规则注册表，不把指标口径交给模型自由发挥；后续可以让模型只输出 `QuestionPlan`，执行仍由注册表和 SQL 校验器完成。
 
+## 回答评价
+
+每条已完成的回答下方有 👍 / 👎：
+
+- 点 👍 直接记为满意，再点一次撤销；
+- 点 👎 直接记为不满意，并展开可选的原因输入框；原因随下一次提问一起提交；
+- 评价写入 `data/feedback/<session_id>.jsonl`，每轮问答写入 `data/conversations/<session_id>.jsonl`（只追加的 JSONL，后续 agent 可直接读取）；
+- 同一会话最近的差评会整理成 `<user_feedback>` 段落，注入模型润色和调查循环的提示词，让后续回答针对性调整；纯模板回答的数字口径不受影响；
+- 接口：`POST/GET/DELETE /feedback`、`GET /conversations`，鉴权与对话相同（`x-api-key`）；对话请求通过 `x-chat-session` 头带上会话 ID。
+
 ## 界面
 
 ![首页（深色）](screenshots/home.png)
@@ -62,7 +72,10 @@ energy-agent/
 │  ├─ src/
 │  └─ rspack.config.ts  # __API_ORIGIN__ 注入
 ├─ server/              # FastAPI BFF
-│  ├─ app.py            # /models、/tenants、/knowledge、/anthropic/v1/messages、SSE
+│  ├─ app.py            # /models、/tenants、/knowledge、/anthropic/v1/messages、/feedback、SSE
+│  ├─ feedback.py       # 回答评价 + 会话轮次落盘（JSONL），生成注入提示词的反馈片段
+│  ├─ test_feedback.py  # 反馈存储 + 提示词注入单测（不连库）
+│  ├─ test_feedback_api.py # /feedback、/conversations 接口单测（不连库）
 │  ├─ semantic.py       # 指标语义层：指标定义 + 问题计划 + 歧义检测
 │  ├─ agent.py          # 路由、固定模板、时间解析、答案组织
 │  ├─ investigator.py   # 自主调查循环：分析 → 选工具 → 观察 → 收口

@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
+import feedback
 import prewarm
 import trace as trace_log
 import usage as usage_meter
@@ -271,6 +272,8 @@ async def root() -> dict[str, Any]:
             "GET /knowledge",
             "POST /anthropic/v1/messages",
             "GET /health",
+            "POST/GET/DELETE /feedback",
+            "GET /conversations",
             "GET/PUT /model/config",
             "POST /model/probe",
         ],
@@ -331,6 +334,10 @@ async def health() -> dict[str, Any]:
         "sql_cache": SQL_CACHE.stats(),
         "metric_cache": metric_cache_stats(),
         "trace": {"enabled": settings.trace_enabled, "path": str(trace_log.TRACE_PATH)},
+        "feedback": {
+            "dir": str(feedback.FEEDBACK_DIR),
+            "conversation_dir": str(feedback.CONVERSATION_DIR),
+        },
     }
 
 
@@ -443,6 +450,71 @@ async def knowledge(request: Request) -> dict[str, Any]:
     return knowledge_payload()
 
 
+@app.post("/feedback")
+async def feedback_put(request: Request) -> dict[str, Any]:
+    """记录/更新一条回答评价。差评原因会进入本会话后续回答的提示词。"""
+    _require_auth(request)
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体需要是 JSON 对象")
+    try:
+        item = feedback.put(
+            payload.get("session_id"),
+            payload.get("message_id"),
+            payload.get("rating"),
+            comment=payload.get("comment"),
+            question=payload.get("question"),
+            answer=payload.get("answer"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.info(
+        "feedback %s session=%s message=%s",
+        item["rating"],
+        item["session_id"],
+        item["message_id"],
+    )
+    return {"ok": True, "item": item}
+
+
+@app.get("/feedback")
+async def feedback_list(
+    request: Request, session_id: str = "", rating: str = ""
+) -> dict[str, Any]:
+    """读取反馈：session_id 必填；rating 可选 up/down。"""
+    _require_auth(request)
+    rows = feedback.items(session_id)
+    if rating in feedback.RATINGS:
+        rows = [row for row in rows if row["rating"] == rating]
+    return {"ok": True, "items": rows}
+
+
+@app.get("/conversations")
+async def conversations(
+    request: Request, session_id: str = "", limit: int = 20
+) -> dict[str, Any]:
+    """读取某会话最近的问答轮次，供后续 agent 还原对话内容。"""
+    _require_auth(request)
+    keep = max(1, min(int(limit or 20), 200))
+    return {"ok": True, "turns": feedback.read_turns(session_id, limit=keep)}
+
+
+@app.delete("/feedback")
+async def feedback_delete(
+    request: Request, session_id: str = "", message_id: str = ""
+) -> dict[str, Any]:
+    """撤销一条反馈。"""
+    _require_auth(request)
+    try:
+        feedback.delete(session_id, message_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True}
+
+
 @app.post("/anthropic/v1/files")
 async def upload_file(request: Request) -> JSONResponse:
     _require_auth(request)
@@ -486,6 +558,9 @@ async def messages(request: Request):
         {"role": message.role, "content": content_to_text(message.content)}
         for message in body.messages
     ]
+    # 前端在请求头带会话 ID；同一个会话的历史差评会注入提示词，供 agent 调整。
+    session_id = (request.headers.get("x-chat-session") or "").strip()
+    feedback_context = feedback.context_block(session_id) if session_id else ""
 
     thinking_enabled = bool(
         isinstance(body.thinking, dict) and body.thinking.get("type") == "enabled"
@@ -497,7 +572,14 @@ async def messages(request: Request):
         usage_meter.begin()
         try:
             result = await asyncio.wait_for(
-                _with_limit(agent.answer(question, thinking_enabled, history=history)),
+                _with_limit(
+                    agent.answer(
+                        question,
+                        thinking_enabled,
+                        history=history,
+                        feedback_context=feedback_context,
+                    )
+                ),
                 timeout=settings.agent_deadline_seconds,
             )
         except asyncio.TimeoutError:
@@ -516,6 +598,13 @@ async def messages(request: Request):
             tokens["output_tokens"],
         )
         _write_trace(request_id, question, result, time.perf_counter() - started, usage=tokens)
+        feedback.record_turn(
+            session_id,
+            question,
+            result.answer,
+            intent=result.intent,
+            request_id=request_id,
+        )
         return JSONResponse(
             content={
                 "id": request_id,
@@ -562,6 +651,7 @@ async def messages(request: Request):
                             thinking_enabled,
                             history=history,
                             progress=progress,
+                            feedback_context=feedback_context,
                         )
                     ),
                     timeout=settings.agent_deadline_seconds,
@@ -662,6 +752,14 @@ async def messages(request: Request):
             )
 
             answer_text = result.answer if result else error_text
+            if result is not None:
+                feedback.record_turn(
+                    session_id,
+                    question,
+                    answer_text,
+                    intent=result.intent,
+                    request_id=request_id,
+                )
             # 结构化查询记录：前端可以继续用答案里的 ```query-log 块，
             # 其它客户端直接消费这个事件，不用解析 Markdown。
             query_records = _extract_query_log(answer_text) if result else None

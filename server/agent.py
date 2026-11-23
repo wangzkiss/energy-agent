@@ -37,6 +37,7 @@ from providers import (
 from semantic import METRICS, QuestionPlan, plan_question
 from tenants import Tenant, resolve_tenant, tenant_answer, tenant_rows
 import caliber
+import feedback
 import investigations
 import selfcheck
 import verifier
@@ -747,8 +748,14 @@ class EnergyAgent:
         thinking_enabled: bool = False,
         history: list[dict[str, str]] | None = None,
         progress: Any = None,
+        feedback_context: str = "",
     ) -> AgentResult:
-        """对外入口：先出结论，再做数字回验（可按开关关闭）。"""
+        """对外入口：先出结论，再做数字回验（可按开关关闭）。
+
+        feedback_context 是本会话最近的差评摘要，会注入模型提示词；
+        用 ContextVar 传递，避免并发会话互相串台。
+        """
+        token = feedback.set_hint(feedback_context)
         verifier.begin_evidence()
         try:
             resolved = self._resume_clarification(question, history) or question
@@ -756,6 +763,7 @@ class EnergyAgent:
             return self._finalize_answer(result)
         finally:
             verifier.reset_evidence()
+            feedback.reset_hint(token)
 
     def _finalize_answer(self, result: AgentResult) -> AgentResult:
         mode = str(getattr(self.config, "answer_verify", "annotate") or "off").lower()
@@ -3101,6 +3109,9 @@ class EnergyAgent:
             "时间、租户或楼层上下文，但所有数字必须以本轮 facts.result 为准，不能复用历史数字。\n"
             "不要输出 SQL，不要输出思考过程，不要使用给定数据以外的内容。"
         )
+        hint = feedback.current_hint()
+        if hint:
+            system = f"{system}\n\n{hint}"
         user = (
             f"用户问题：{question}\n\n"
             f"<facts>\n{json.dumps(facts, ensure_ascii=False, indent=2, default=str)}\n</facts>\n\n"

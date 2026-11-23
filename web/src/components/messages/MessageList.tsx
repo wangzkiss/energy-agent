@@ -141,6 +141,16 @@ export const MessageList = ({
 
   const lastIndex = messages.length - 1
   const uploadRetryId = getUploadRetryId(messages, streaming)
+  // 回答对应的提问：可见消息已按分支过滤，顺序扫一遍即可（O(n)）。
+  const questions = new Map<string, string>()
+  let currentQuestion = ''
+  for (const message of messages) {
+    if (message.role === 'user') {
+      currentQuestion = message.content
+    } else {
+      questions.set(message.id, currentQuestion)
+    }
+  }
   return (
     <ScrollToBottomContext.Provider value={scrollToBottom}>
       <div ref={isMobile ? undefined : scrollRef} className={styles.container}>
@@ -164,6 +174,7 @@ export const MessageList = ({
                   key={message.id}
                   sessionId={session.id}
                   message={message}
+                  question={questions.get(message.id) ?? ''}
                   isLast={index === lastIndex}
                   streaming={streaming && index === lastIndex}
                   busy={streaming}
