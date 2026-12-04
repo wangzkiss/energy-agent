@@ -366,6 +366,39 @@ class ToolLoopTest(unittest.TestCase):
         self.assertIn("SELECT meter_id", payload["records"][0]["sql"])
         self.assertTrue(payload["records"][0]["ok"])
 
+    def test_batch_record_keeps_each_sql(self) -> None:
+        """run_sql_batch 的查询记录要能展开每条 SQL，而不是只剩一个“-”。"""
+        import json
+        import re
+
+        llm = FakeLLM(
+            [
+                '{"action":"tool","tool":"run_sql_batch","args":{"source":"doris","queries":['
+                '{"label":"表计","sql":"SELECT meter_id FROM nwdy_dm.dm_eo_e_meter_di '
+                "WHERE tenant_id = 1026 AND data_time = '2026-11-18' LIMIT 5\"},"
+                '{"label":"用电","sql":"SELECT energy_value FROM nwdy_dm.dm_eo_e_meter_di '
+                "WHERE tenant_id = 1026 AND data_time = '2026-11-18' LIMIT 5\"}]}}",
+                '{"action":"final","answer":"### 结论\\n完成。"}',
+            ]
+        )
+        investigator = DataInvestigator(llm, settings, today=date(2026, 11, 19))
+        result = asyncio.run(
+            investigator.investigate_sources("比较一下", [doris_source(FakeProvider())])
+        )
+        assert result is not None
+        match = re.search(r"```query-log\n(.+?)\n```", result.answer, re.S)
+        self.assertIsNotNone(match)
+        payload = json.loads(match.group(1))
+        record = payload["records"][0]
+        self.assertEqual(record["tool"], "run_sql_batch")
+        self.assertIn("SELECT meter_id", record["sql"])
+        self.assertIn("SELECT energy_value", record["sql"])
+        self.assertIn("表计", record["sql"])
+        self.assertEqual(record["source"], "doris")
+        self.assertEqual(record["database"], "nwdy_dm")
+        # 审计日志按子查询逐条记账，扇出查询不能被漏掉。
+        self.assertEqual(len(result.sql_log), 2)
+
     def test_bad_json_falls_back_without_crashing(self) -> None:
         llm = FakeLLM(["不是 JSON", "仍然不是 JSON", "还是不是 JSON"])
         investigator = DataInvestigator(llm, settings, today=date(2026, 11, 19))

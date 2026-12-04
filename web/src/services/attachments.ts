@@ -13,7 +13,14 @@ export const ACCEPT = ACCEPTED_EXTS.map((ext) => `.${ext}`).join(',')
 export const MAX_SIZE_MB = 64
 /** 按 user_data 上传的文件（纯文本、代码、表格、电子书）原文件上限更小 */
 export const MAX_USER_DATA_SIZE_MB = 32
+/** 图片上限：BFF 单张 10MB，客户端会先压到 ~1MB */
+export const MAX_IMAGE_SIZE_MB = 10
 export const MAX_COUNT = 50
+/** 单轮最多 4 张图片：再多既贵又容易被模型忽略 */
+export const MAX_IMAGES = 4
+/** 图片长边上限与压缩目标：兼顾截图文字可读性与请求体积 */
+const IMAGE_MAX_EDGE = 1600
+const IMAGE_TARGET_BYTES = 1_200_000
 /** 同时上传的文件数 */
 const MAX_CONCURRENT = 3
 
@@ -37,10 +44,14 @@ export const getUploadPurpose = (name: string, isImage: boolean): FilePurpose | 
 }
 
 /** 文件允许的最大体积（MB），按上传时的 purpose 区分 */
-const getMaxSizeMB = (file: File) =>
-  getUploadPurpose(file.name, isImage(resolveMimeType(file))) === 'user_data'
+const getMaxSizeMB = (file: File) => {
+  if (isImage(resolveMimeType(file))) {
+    return MAX_IMAGE_SIZE_MB
+  }
+  return getUploadPurpose(file.name, false) === 'user_data'
     ? MAX_USER_DATA_SIZE_MB
     : MAX_SIZE_MB
+}
 
 /** 添加前校验：格式 → 大小 → 数量，任一不满足即整批不添加 */
 export const validateFiles = (files: File[], currentCount: number): TranslationMessage | null => {
@@ -230,7 +241,7 @@ export const getExtension = (name: string) => {
   return dot > 0 ? name.slice(dot + 1).toUpperCase() : ''
 }
 
-export const formatSize = (bytes: number) => {
+export const formatSize = (bytes: number): string => {
   if (bytes < 1024) {
     return `${bytes} B`
   }
@@ -242,4 +253,81 @@ export const formatSize = (bytes: number) => {
     unit++
   }
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`
+}
+
+type DecodedImage = {
+  width: number
+  height: number
+  source: CanvasImageSource
+  release: () => void
+}
+
+const decodeImage = async (file: File): Promise<DecodedImage> => {
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(file)
+    return {
+      width: bitmap.width,
+      height: bitmap.height,
+      source: bitmap,
+      release: () => bitmap.close?.(),
+    }
+  }
+  const url = URL.createObjectURL(file)
+  const image = new Image()
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve()
+    image.onerror = () => reject(new Error('图片解码失败'))
+    image.src = url
+  })
+  return {
+    width: image.naturalWidth,
+    height: image.naturalHeight,
+    source: image,
+    release: () => URL.revokeObjectURL(url),
+  }
+}
+
+/**
+ * 上传前把大图压到长边 1600、约 1MB：既省流量，也省模型的图片 token。
+ * GIF 保持原样（不处理动图）；解码或压缩失败时退回原文件，不让上传直接失败。
+ */
+export const compressImage = async (file: File): Promise<File> => {
+  const mime = resolveMimeType(file)
+  if (!isImage(mime) || mime === 'image/gif') {
+    return file
+  }
+  let decoded: DecodedImage | null = null
+  try {
+    decoded = await decodeImage(file)
+    const longest = Math.max(decoded.width, decoded.height)
+    if (longest <= IMAGE_MAX_EDGE && file.size <= IMAGE_TARGET_BYTES) {
+      return file
+    }
+    const scale = Math.min(1, IMAGE_MAX_EDGE / longest)
+    const width = Math.max(1, Math.round(decoded.width * scale))
+    const height = Math.max(1, Math.round(decoded.height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (!context) {
+      return file
+    }
+    // 透明背景铺白，避免转 JPEG 后透明区变黑
+    context.fillStyle = '#ffffff'
+    context.fillRect(0, 0, width, height)
+    context.drawImage(decoded.source, 0, 0, width, height)
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.86)
+    )
+    if (!blob || blob.size >= file.size) {
+      return file
+    }
+    const name = `${file.name.replace(/\.[^.]+$/, '') || 'image'}.jpg`
+    return new File([blob], name, { type: 'image/jpeg', lastModified: Date.now() })
+  } catch {
+    return file
+  } finally {
+    decoded?.release()
+  }
 }

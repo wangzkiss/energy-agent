@@ -68,6 +68,13 @@ class BatchTest(unittest.TestCase):
         for label in ("A站", "B站", "C站"):
             self.assertIn(label, outcome.summary)
         self.assertEqual(outcome.facts["queries"], 3)
+        # 查询记录依赖 batch 里逐条的 sql/label，否则卡片只能显示“-”。
+        self.assertEqual(
+            [item["label"] for item in outcome.facts["batch"]], ["A站", "B站", "C站"]
+        )
+        self.assertTrue(all(SQL in item["sql"] for item in outcome.facts["batch"]))
+        self.assertEqual(outcome.facts["source"], "doris")
+        self.assertEqual(outcome.facts["database"], "nwdy_dm")
 
     def test_one_failure_does_not_kill_others(self) -> None:
         instance = box()
@@ -86,6 +93,9 @@ class BatchTest(unittest.TestCase):
         self.assertIn("bad", outcome.error)
         self.assertIn("ok（", outcome.summary)
         self.assertIn("1/2 条成功", outcome.summary)
+        failed = [item for item in outcome.facts["batch"] if not item["ok"]]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("DELETE FROM", failed[0]["sql"])
 
     def test_rejects_more_than_four(self) -> None:
         instance = box()

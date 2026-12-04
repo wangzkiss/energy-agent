@@ -53,3 +53,27 @@ def latest_user_text(messages: list[ChatMessage]) -> str:
             if text:
                 return text
     return ""
+
+
+def last_user_message(messages: list[ChatMessage]) -> ChatMessage | None:
+    """最后一条用户消息（哪怕只有图片、没有文字）。"""
+    for message in reversed(messages):
+        if message.role == "user":
+            return message
+    return None
+
+
+def latest_user_images(messages: list[ChatMessage]) -> list[dict[str, Any]]:
+    """最后一条用户消息里的 image 块；只认当前这轮上传的图片。
+
+    图片进历史后不再重复送给模型：多轮追问靠上一轮回答里的文字，避免每轮都
+    把几 MB 的 base64 重新发一遍。
+    """
+    message = last_user_message(messages)
+    if message is None or isinstance(message.content, str):
+        return []
+    return [
+        dict(block)
+        for block in message.content
+        if isinstance(block, dict) and block.get("type") == "image"
+    ]

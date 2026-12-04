@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -541,6 +542,10 @@ def _thinking_for(intent: str) -> list[str]:
     return common
 
 
+# 本轮开放调查失败的原因（模型 403/超时等），用于生成可解释的回答。
+_INVESTIGATION_ERROR: ContextVar[str] = ContextVar("agent_investigation_error", default="")
+
+
 def should_investigate(question: str) -> bool:
     """开放调查只处理像数据问题的新问题，避免“你好/谢谢”也去连库。"""
     text = question.replace(" ", "")
@@ -749,17 +754,21 @@ class EnergyAgent:
         history: list[dict[str, str]] | None = None,
         progress: Any = None,
         feedback_context: str = "",
+        image_context: str = "",
     ) -> AgentResult:
         """对外入口：先出结论，再做数字回验（可按开关关闭）。
 
         feedback_context 是本会话最近的差评摘要，会注入模型提示词；
         用 ContextVar 传递，避免并发会话互相串台。
+        image_context 是读图得到的设备名称/表计编号；带上它时直接走工具调查查库。
         """
         token = feedback.set_hint(feedback_context)
         verifier.begin_evidence()
         try:
             resolved = self._resume_clarification(question, history) or question
-            result = await self._answer_once(resolved, thinking_enabled, history, progress)
+            result = await self._answer_once(
+                resolved, thinking_enabled, history, progress, image_context=image_context
+            )
             return self._finalize_answer(result)
         finally:
             verifier.reset_evidence()
@@ -768,14 +777,16 @@ class EnergyAgent:
     def _finalize_answer(self, result: AgentResult) -> AgentResult:
         mode = str(getattr(self.config, "answer_verify", "annotate") or "off").lower()
         facts = result.facts if isinstance(result.facts, dict) else {}
+        # 失败说明里没有数字和口径，跳过回验/自检，避免"未写明单位"之类的噪声。
+        failed = bool(facts.get("model_error"))
         # 业务知识/会话记忆里的数字来自文档而不是查询结果，不做回验，避免噪声。
-        if mode != "off" and result.intent not in {"knowledge", "memory"}:
+        if not failed and mode != "off" and result.intent not in {"knowledge", "memory"}:
             evidence = verifier.take_evidence() + [facts]
             report = verifier.verify_answer(result.answer, evidence)
             facts["verify"] = report.as_facts()
             if mode == "annotate" and report.unverified:
                 result.answer = result.answer + report.annotation()
-        if bool(getattr(self.config, "answer_selfcheck", True)):
+        if not failed and bool(getattr(self.config, "answer_selfcheck", True)):
             issues = selfcheck.run(result.answer, facts, result.intent)
             if issues:
                 facts["selfcheck"] = [issue.as_facts() for issue in issues]
@@ -814,8 +825,10 @@ class EnergyAgent:
         thinking_enabled: bool = False,
         history: list[dict[str, str]] | None = None,
         progress: Any = None,
+        image_context: str = "",
     ) -> AgentResult:
         """progress: 可选的 async 回调，用于把真实的分析/工具步骤推给前端。"""
+        _INVESTIGATION_ERROR.set("")
         self.refresh_today()
         question = question.strip()
         if progress is not None:
@@ -946,18 +959,61 @@ class EnergyAgent:
         tenant_facts = self._tenant_facts(requested_tenant) if requested_tenant else None
         query_provider = self.provider
 
-        semantic_result = await self._semantic_result(
-            plan,
-            question=question,
-            requested_tenant=requested_tenant,
-            tenant_facts=tenant_facts,
-            start=start,
-            end=end,
-            range_label=range_label,
-            thinking=thinking,
-        )
-        if semantic_result is not None:
-            return semantic_result
+        # 带图片的问题不走模板指标：模板只会答整个租户/项目，不会按图里的表计过滤。
+        semantic_result = None
+        if not image_context:
+            semantic_result = await self._semantic_result(
+                plan,
+                question=question,
+                requested_tenant=requested_tenant,
+                tenant_facts=tenant_facts,
+                start=start,
+                end=end,
+                range_label=range_label,
+                thinking=thinking,
+            )
+            if semantic_result is not None:
+                return semantic_result
+
+        # 带图片的问题：图里往往只有设备名称/表计编号，没有读数。按图片里的标识
+        # 直接走工具调查去查库，避免“模板指标答成整个租户的总量”或直接拒答。
+        if image_context:
+            investigation = await self._try_investigation(
+                self._question_with_image(question, image_context),
+                intent,
+                requested_tenant,
+                tenant_facts,
+                context,
+                progress=progress,
+                force=True,
+            )
+            if investigation is not None:
+                result = self._investigation_result(
+                    intent, title, question, investigation, context, thinking_enabled
+                )
+                result.facts["image_identifiers"] = image_context
+                result.facts["mode"] = "image+db"
+                return result
+            facts = self._base_facts(intent, question, start, end, range_label, tenant_facts)
+            facts["image_identifiers"] = image_context
+            facts["model_error"] = str(
+                getattr(self.investigator, "last_error", "") or "图片信息查库未完成"
+            )
+            return AgentResult(
+                intent=intent,
+                title="查询未完成",
+                answer=(
+                    "### 结论\n\n"
+                    "我识别到了图中的信息，但按这些标识去数据库核对时没有完成查询，"
+                    "无法给出可靠数字。\n\n"
+                    f"### 图中识别\n\n{image_context}\n\n"
+                    "### 可以怎么继续\n\n"
+                    "- 补充这些设备所属的租户或项目名称；\n"
+                    "- 或直接用文字给出表计编号再查一次。"
+                ),
+                thinking=thinking,
+                facts=facts,
+            )
 
         # 固定模板只能回答“明确命中口径”的问题。一旦问题要求额外维度
         # （楼层/设备/类型/对比……），先把问题交给能自己选工具的调查循环。
@@ -1212,6 +1268,19 @@ class EnergyAgent:
                         ),
                     )
             elif intent == "unknown":
+                # 带数据诉求的开放问题（如“荣耀下定时策略包含 H1 的有哪些”）失败时，
+                # 不能拿“已识别租户”的卡片糊弄，必须说明模型/调查为什么没完成。
+                model_error = _INVESTIGATION_ERROR.get()
+                if should_investigate(question) and model_error:
+                    facts = self._base_facts(intent, question, start, end, range_label, tenant_facts)
+                    facts["model_error"] = model_error
+                    return AgentResult(
+                        intent=intent,
+                        title="查询未完成",
+                        answer=self._model_unavailable_answer(requested_tenant, model_error),
+                        thinking=thinking,
+                        facts=facts,
+                    )
                 return AgentResult(
                     intent=intent,
                     title=title,
@@ -1282,10 +1351,14 @@ class EnergyAgent:
         if intent in ("capability", "unknown"):
             answer = CAPABILITY_TEXT
             if intent == "unknown":
-                answer = (
-                    "我暂时没有识别出具体指标。当前支持总用电、趋势、表计排名、"
-                    "室温、控制统计、告警统计和租户目录。\n\n" + CAPABILITY_TEXT
-                )
+                model_error = _INVESTIGATION_ERROR.get()
+                if model_error and should_investigate(question):
+                    answer = self._model_unavailable_answer(requested_tenant, model_error)
+                else:
+                    answer = (
+                        "我暂时没有识别出具体指标。当前支持总用电、趋势、表计排名、"
+                        "室温、控制统计、告警统计和租户目录。\n\n" + CAPABILITY_TEXT
+                    )
             return AgentResult(intent=intent, title=title, answer=answer, thinking=thinking, facts=facts)
 
         if self._is_unavailable(intent, facts):
@@ -2563,6 +2636,33 @@ class EnergyAgent:
             ]
         )
 
+    def _model_unavailable_answer(self, tenant: Tenant | None, error: str) -> str:
+        """模型不可用时明确说明失败原因，不拿租户卡片或能力清单冒充答案。"""
+        reason = " ".join(str(error).split())[:300] or "未知错误"
+        lines = [
+            "### 这次没有查成",
+            "",
+            "这个问题需要模型拆解目标表/字段并生成只读 SQL，但模型调用失败了，"
+            "所以没有返回数据；数据库（Archery 只读通道）本身是通的。",
+            "",
+            f"- 失败原因：`{reason}`",
+        ]
+        if tenant is not None:
+            lines.append(
+                f"- 已识别租户：**{tenant.name or tenant.code}**"
+                f"（`{tenant.code}` / `{tenant.doris_db}`）"
+            )
+        lines.extend(
+            [
+                "",
+                "### 怎么恢复",
+                "",
+                "- 检查「设置 → 模型」里的 API 地址、模型名和 API Key，或重启本地模型代理；",
+                "- 模型恢复后重问一次即可，表格类配置数据不需要重新准备。",
+            ]
+        )
+        return "\n".join(lines)
+
     def _cold_station_answer(
         self,
         rows: list[dict[str, Any]],
@@ -2821,7 +2921,7 @@ class EnergyAgent:
     ) -> Any | None:
         if not self.config.agent_tool_loop and not force:
             return None
-        if intent == "unknown" and not should_investigate(question) and not seed_facts:
+        if intent == "unknown" and not should_investigate(question) and not seed_facts and not force:
             return None
         if not force and intent not in ("unknown", "data_quality", "mysql"):
             return None
@@ -2852,10 +2952,25 @@ class EnergyAgent:
             seed_facts=seed_facts,
         )
         if investigation is None:
+            reason = str(getattr(self.investigator, "last_error", "") or "")
+            _INVESTIGATION_ERROR.set(reason)
             return None
         if progress is not None:
             await progress("汇总查询结果并组织结论")
         return investigation
+
+    @staticmethod
+    def _question_with_image(question: str, image_context: str) -> str:
+        """把图片里识别到的标识拼进问题，供调查循环按标识查库。"""
+        return (
+            "【用户上传的图片（读图结果，不是查询结果）】\n"
+            f"{image_context}\n\n"
+            f"用户问题：{question}\n\n"
+            "要求：只回答用户问题；需要业务数据时用上面的名称/编号查库核对。"
+            "如果问题问的是用电量/读数，而库里查不到这块表计，就直接用上面的「图中读数」回答，"
+            "并注明“来自图片”；不要用表计档案数量、表计总数这类无关统计作答。"
+            "查不到就说明查不到，并列出核对过的条件。"
+        )
 
     @staticmethod
     def _prefers_mysql(question: str) -> bool:

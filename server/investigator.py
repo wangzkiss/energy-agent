@@ -131,6 +131,23 @@ def _compact_json(value: Any, limit: int = 600) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _batch_sql_text(items: Any) -> str:
+    """把 run_sql_batch 的多条 SQL 拼成可读、可整体复制的文本。"""
+    if not isinstance(items, list):
+        return ""
+    blocks: list[str] = []
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            continue
+        sql = str(item.get("sql") or "").strip()
+        if not sql:
+            continue
+        label = str(item.get("label") or f"查询{index}").strip()
+        suffix = "" if item.get("ok") is not False else "（失败）"
+        blocks.append(f"-- [{index}] {label}{suffix}\n{sql}")
+    return "\n\n".join(blocks)
+
+
 def _markdown_table(rows: list[dict[str, Any]], limit: int = 10) -> list[str]:
     """把查询结果渲染成 Markdown 表格，用于模型总结失败时的兜底。"""
     clean = [row for row in rows if isinstance(row, dict)]
@@ -170,6 +187,8 @@ class DataInvestigator:
         self.today = today or date.today()
         self.max_steps = max(3, min(int(max_steps or MAX_STEPS), 12))
         self.soft_steps = min(SOFT_STEPS, self.max_steps)
+        # 最近一次调查为什么没做成（模型不可用等），供上层生成可解释的回答。
+        self.last_error = ""
 
     def doris_source(self, provider: Any) -> QuerySource:
         cfg = getattr(provider, "config", self.config)
@@ -240,6 +259,7 @@ class DataInvestigator:
         seed_facts: dict[str, Any] | None = None,
     ) -> Investigation | None:
         """多数据源多步调查；所有工具调用都经过 toolbox 的只读校验。"""
+        self.last_error = ""
         if not self.llm.configured or not sources:
             return None
         source_map = {source.key: source for source in sources}
@@ -314,6 +334,7 @@ class DataInvestigator:
                 )
             except Exception as exc:  # noqa: BLE001 - 调查失败回退固定模板
                 logger.warning("investigator model failed: %s", exc)
+                self.last_error = f"模型调用失败：{exc}"
                 fallback = self._observations_answer(observations)
                 return self._finish(fallback, sources, observations, toolbox) if fallback else None
 
@@ -957,6 +978,9 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
             args = item.get("args") or {}
             facts = item.get("facts") or {}
             raw_sql = str(facts.get("sql") or args.get("sql") or "").strip()
+            if not raw_sql:
+                # run_sql_batch 没有单条 sql，用逐条语句拼出来，避免卡片只剩一个“-”。
+                raw_sql = _batch_sql_text(facts.get("batch")).strip()
             detail = (
                 raw_sql
                 or args.get("metric")
@@ -1002,17 +1026,36 @@ SQL 规则（会被程序强制校验，违反会直接失败）：
             + f"- 本次可用数据源：{source_summary}。"
         )
 
-        sql_log = [
-            {
-                "source": (item.get("args") or {}).get("source"),
-                "database": (item.get("facts") or {}).get("database"),
-                "sql": (item.get("facts") or {}).get("sql"),
-                "row_count": (item.get("facts") or {}).get("row_count"),
-                "error": item.get("error"),
-            }
-            for item in observations
-            if (item.get("facts") or {}).get("sql")
-        ]
+        sql_log: list[dict[str, Any]] = []
+        for item in observations:
+            obs_args = item.get("args") or {}
+            obs_facts = item.get("facts") or {}
+            if obs_facts.get("sql"):
+                sql_log.append(
+                    {
+                        "source": obs_args.get("source") or obs_facts.get("source"),
+                        "database": obs_facts.get("database"),
+                        "sql": obs_facts.get("sql"),
+                        "row_count": obs_facts.get("row_count"),
+                        "error": item.get("error"),
+                    }
+                )
+                continue
+            # 扇出查询没有单条 sql，按子查询逐条记账，审计里也能看到真实语句。
+            for entry in obs_facts.get("batch") or []:
+                if not isinstance(entry, dict) or not entry.get("sql"):
+                    continue
+                sql_log.append(
+                    {
+                        "source": obs_args.get("source") or obs_facts.get("source"),
+                        "database": obs_facts.get("database"),
+                        "label": entry.get("label"),
+                        "sql": entry.get("sql"),
+                        "row_count": entry.get("rows"),
+                        "error": entry.get("error")
+                        or (None if entry.get("ok") is not False else item.get("error")),
+                    }
+                )
         tool_log = [
             {
                 "tool": item.get("tool"),

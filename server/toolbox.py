@@ -724,14 +724,38 @@ class AgentToolbox:
         blocks: list[str] = []
         failures: list[str] = []
         total_rows = 0
-        for (label, _), outcome in zip(prepared, outcomes):
+        # 逐条留下 SQL：查询记录里 batch 也要能展开/复制真实语句，而不是只显示一个“-”。
+        batch: list[dict[str, Any]] = []
+        batch_source = ""
+        batch_database = ""
+        for (label, query_sql), outcome in zip(prepared, outcomes):
             if isinstance(outcome, BaseException):
                 failures.append(f"{label}: {outcome}")
                 blocks.append(f"### {label}\n失败：{outcome}")
+                batch.append(
+                    {
+                        "label": label,
+                        "sql": query_sql,
+                        "ok": False,
+                        "rows": 0,
+                        "error": str(outcome),
+                    }
+                )
                 continue
-            rows = (outcome.facts or {}).get("row_count") or 0
+            facts = outcome.facts or {}
+            rows = facts.get("row_count") or 0
             total_rows += rows
+            batch_source = batch_source or str(facts.get("source") or "")
+            batch_database = batch_database or str(facts.get("database") or "")
             blocks.append(f"### {label}（{rows} 行）\n{outcome.summary}")
+            batch.append(
+                {
+                    "label": label,
+                    "sql": str(facts.get("sql") or query_sql),
+                    "ok": outcome.ok,
+                    "rows": rows,
+                }
+            )
         summary = "\n\n".join(blocks)
         if failures:
             summary = (
@@ -743,7 +767,14 @@ class AgentToolbox:
             ok=not failures,
             error="；".join(failures),
             summary=summary,
-            facts={"queries": len(prepared), "failed": len(failures), "row_count": total_rows},
+            facts={
+                "queries": len(prepared),
+                "failed": len(failures),
+                "row_count": total_rows,
+                "source": batch_source or (source or ""),
+                "database": batch_database,
+                "batch": batch,
+            },
         )
 
     async def _compute(self, args: dict[str, Any]) -> ToolOutcome:

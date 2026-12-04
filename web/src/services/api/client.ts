@@ -98,9 +98,26 @@ export const verifyApiKey = async (apiKey: string, signal?: AbortSignal): Promis
   })
 }
 
+/** 读取文件为纯 base64（去掉 data URL 前缀） */
+const fileToBase64 = (blob: Blob, signal?: AbortSignal): Promise<string> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('上传已取消', 'AbortError'))
+      return
+    }
+    const reader = new FileReader()
+    reader.onerror = () => reject(reader.error ?? new Error('读取图片失败'))
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      const comma = result.indexOf(',')
+      resolve(comma >= 0 ? result.slice(comma + 1) : '')
+    }
+    reader.readAsDataURL(blob)
+  })
+
 /**
- * POST /anthropic/v1/files 上传附件（不设过期时间，会话里的历史附件一直可用）。
- * purpose 为 null 时不传该字段（图片）；purpose 必须排在 file 之前。
+ * POST /anthropic/v1/files 上传图片（不设过期时间，会话里的历史附件一直可用）。
+ * 只收图片：前端压到 ~1MB 后以 JSON + base64 提交，后端按 file_id 存盘。
  */
 export const uploadFile = async (
   apiKey: string,
@@ -108,15 +125,16 @@ export const uploadFile = async (
   purpose: FilePurpose | null,
   signal?: AbortSignal
 ): Promise<FileObject> => {
-  const form = new FormData()
-  if (purpose) {
-    form.append('purpose', purpose)
-  }
-  form.append('file', file)
+  const data = await fileToBase64(file, signal)
   const response = await request(`${ANTHROPIC_BASE_URL}/files`, {
     method: 'POST',
-    headers: anthropicHeaders(apiKey, true),
-    body: form,
+    headers: { ...anthropicHeaders(apiKey, true), 'content-type': 'application/json' },
+    body: JSON.stringify({
+      filename: file.name,
+      media_type: file.type,
+      data,
+      ...(purpose ? { purpose } : {}),
+    }),
     signal,
   })
   return (await response.json()) as FileObject

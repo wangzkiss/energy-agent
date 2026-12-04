@@ -1,7 +1,12 @@
 # Start the energy-efficiency Agent (BFF + web) with one command.
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File "E:\Desktop\zuolin\energy-agent\start.ps1"
+#   ... start.ps1 -BffOnly   # only start/check the BFF, leave the web dev server alone
 # If a service is already running on its port, this script leaves it alone and reports it.
+param(
+    [switch]$BffOnly
+)
+
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -89,7 +94,9 @@ if (Test-BffHealth) {
 }
 
 $webProcess = $null
-if (Test-Port $webPort) {
+if ($BffOnly) {
+    Write-Host "[WEB] skipped (-BffOnly)" -ForegroundColor DarkGray
+} elseif (Test-Port $webPort) {
     Write-Host "[WEB] port $webPort already listening: http://127.0.0.1:$webPort" -ForegroundColor Green
 } else {
     $webOut = Join-Path $logDir "web.out.log"
@@ -150,6 +157,8 @@ if ($webProcess) {
 
 Write-Host ""
 Write-Host "Energy Agent is ready." -ForegroundColor Green
-Write-Host "Frontend: http://127.0.0.1:$webPort"
+if (-not $BffOnly) {
+    Write-Host "Frontend: http://127.0.0.1:$webPort"
+}
 Write-Host "BFF:      http://127.0.0.1:8088"
 Write-Host "Logs:     $logDir"

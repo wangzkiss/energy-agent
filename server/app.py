@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import json
 import logging
@@ -23,8 +25,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import feedback
 import prewarm
 import trace as trace_log
+import uploads
 import usage as usage_meter
-from agent import EnergyAgent, detect_intent
+import vision
+from agent import DATA_INTENTS, EnergyAgent, detect_intent
 from caches import SCHEMA_CACHE, SQL_CACHE
 from config import settings
 from knowledge import knowledge_payload
@@ -33,7 +37,12 @@ from model_config import load as load_model_config
 from model_config import normalize as normalize_model_config
 from model_config import public as public_model_config
 from model_config import save as save_model_config
-from models import ChatRequest, content_to_text, latest_user_text
+from models import (
+    ChatRequest,
+    content_to_text,
+    last_user_message,
+    latest_user_images,
+)
 from providers import get_provider
 from semantic import plan_question
 from tenants import tenant_rows
@@ -280,6 +289,78 @@ async def root() -> dict[str, Any]:
     }
 
 
+IMAGE_QUERY_INTENTS = DATA_INTENTS | {"data_quality", "mysql", "cold_station"}
+IMAGE_QUERY_HINTS = (
+    "查",
+    "统计",
+    "多少",
+    "用电",
+    "电量",
+    "电耗",
+    "负荷",
+    "功率",
+    "温度",
+    "告警",
+    "报警",
+    "趋势",
+    "排名",
+    "读数",
+    "电费",
+    "对比",
+)
+
+
+def _image_wants_data(question: str) -> bool:
+    """图片 + 这类问题需要查库：图里只有设备/编号，数字得从库里取。"""
+    text = (question or "").strip()
+    # 没写问题（只发了图）时按“解读这张图”处理，不去查库。
+    if not text or text == vision.DEFAULT_QUESTION:
+        return False
+    intent = detect_intent(text)
+    if intent in IMAGE_QUERY_INTENTS:
+        return True
+    if intent != "unknown":
+        return False
+    return any(word in text for word in IMAGE_QUERY_HINTS)
+
+
+async def _answer_with_images(
+    question: str,
+    images: list[tuple[str, bytes]],
+    history: list[dict[str, str]],
+    thinking_enabled: bool,
+    feedback_context: str,
+    progress: Any = None,
+) -> Any:
+    """带图问题：先抽取图中的设备/表计标识，需要业务数据时按标识查库。
+
+    纯看图问题（这张图写了什么）仍走 vision.answer；只有问题本身要用电/设备
+    数据、且图里能抽出标识时才进 agent 的工具调查，避免“图里没数字就拒答”。
+    """
+    identifiers = ""
+    if _image_wants_data(question) and getattr(agent.config, "agent_tool_loop", True):
+        if progress is not None:
+            await progress("识别图片中的设备名称/表计编号")
+        try:
+            identifiers = await vision.extract_identifiers(llm, images, question)
+        except vision.VisionError as exc:
+            logger.info("图片标识抽取失败，退回看图回答：%s", exc)
+            identifiers = ""
+    if identifiers:
+        result = await agent.answer(
+            question,
+            thinking_enabled,
+            history=history,
+            progress=progress,
+            feedback_context=feedback_context,
+            image_context=identifiers,
+        )
+        result.answer = f"> 图中识别：{identifiers.replace(chr(10), '；')}\n\n{result.answer}"
+        result.facts["image_identifiers"] = identifiers
+        return result
+    return await vision.answer(llm, images, question, history=history, progress=progress)
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     current_tenant = next((row for row in tenant_rows() if row["current"]), None)
@@ -292,6 +373,7 @@ async def health() -> dict[str, Any]:
         "llm_base_url": llm.base_url,
         "llm_protocol": llm.protocol,
         "llm_configured": llm.configured,
+        "llm_last_error": getattr(llm, "last_error", ""),
         "model_config": model_view,
         "auth_required": bool(settings.bff_token),
         "current_tenant_id": settings.doris_tenant_id,
@@ -308,6 +390,13 @@ async def health() -> dict[str, Any]:
             else None
         ),
         "sql_investigation": "llm_tool_loop",
+        "image_input": {
+            "enabled": True,
+            "mode": "vision_answer",
+            "max_images": vision.MAX_IMAGES,
+            "max_mb": uploads.MAX_BYTES // 1024 // 1024,
+            "protocol": llm.protocol,
+        },
         "agent_tool_loop": settings.agent_tool_loop,
         "agent_native_tools": settings.agent_native_tools,
         "agent_max_concurrency": settings.agent_max_concurrency,
@@ -517,25 +606,52 @@ async def feedback_delete(
 
 @app.post("/anthropic/v1/files")
 async def upload_file(request: Request) -> JSONResponse:
+    """上传图片（Files API 的本地实现，只收图片）。
+
+    前端把图片压到 ~1MB 后以 JSON + base64 上传，不依赖 multipart 解析库；
+    响应用 Anthropic Files API 的字段形状，前端只消费 `id`。
+    """
     _require_auth(request)
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是对象")
+
+    filename = str(payload.get("filename") or "").strip() or "image.png"
+    media_type = str(payload.get("media_type") or "").strip().lower() or uploads.mime_for_name(filename)
+    data_b64 = payload.get("data")
+    if not isinstance(data_b64, str) or not data_b64.strip():
+        raise HTTPException(status_code=400, detail="缺少图片数据 data（base64）")
+    try:
+        raw = base64.b64decode(data_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="图片 base64 解码失败") from exc
+
+    try:
+        meta = uploads.save(raw, filename, media_type)
+    except uploads.UploadError as exc:
+        status = 413 if "太大" in str(exc) else 415
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+
     return JSONResponse(
-        status_code=501,
         content={
-            "error": {
-                "type": "not_supported",
-                "message": "首期不启用附件上传；请直接描述要查询的指标。",
-            }
-        },
+            "id": meta["id"],
+            "type": "file",
+            "filename": meta["filename"],
+            "mime_type": meta["mime_type"],
+            "size_bytes": meta["size"],
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(meta["created_at"])),
+        }
     )
 
 
 @app.delete("/anthropic/v1/files/{file_id}")
-async def delete_file(file_id: str, request: Request) -> JSONResponse:
+async def delete_file(file_id: str, request: Request) -> dict[str, Any]:
     _require_auth(request)
-    return JSONResponse(
-        status_code=501,
-        content={"error": {"type": "not_supported", "message": f"附件功能未启用：{file_id}"}},
-    )
+    uploads.delete(file_id)
+    return {"id": file_id, "type": "file_deleted", "deleted": True}
 
 
 @app.post("/anthropic/v1/messages")
@@ -551,7 +667,26 @@ async def messages(request: Request):
     except Exception as exc:  # noqa: BLE001 - 返回前端可读的错误
         raise HTTPException(status_code=400, detail=f"请求体不符合协议: {exc}") from exc
 
-    question = latest_user_text(body.messages)
+    last_user = last_user_message(body.messages)
+    question = content_to_text(last_user.content) if last_user is not None else ""
+    # 只认本轮最后一条用户消息里的图片；历史图片不重复回传，追问靠上一轮回答。
+    image_blocks = latest_user_images(body.messages)
+    images: list[tuple[str, bytes]] = []
+    if image_blocks:
+        if len(image_blocks) > vision.MAX_IMAGES:
+            raise HTTPException(
+                status_code=400, detail=f"一次最多分析 {vision.MAX_IMAGES} 张图片"
+            )
+        images, missing = vision.resolve_images(image_blocks)
+        if not images:
+            detail = (
+                "图片已过期，请重新上传"
+                if missing
+                else "图片格式不支持，请上传 PNG/JPEG/WebP/GIF"
+            )
+            raise HTTPException(status_code=410, detail=detail)
+    if images and not question.strip():
+        question = vision.DEFAULT_QUESTION
     if not question:
         raise HTTPException(status_code=400, detail="没有找到用户问题")
     history = [
@@ -571,17 +706,30 @@ async def messages(request: Request):
     if not body.stream:
         usage_meter.begin()
         try:
-            result = await asyncio.wait_for(
-                _with_limit(
-                    agent.answer(
-                        question,
-                        thinking_enabled,
-                        history=history,
-                        feedback_context=feedback_context,
-                    )
-                ),
-                timeout=settings.agent_deadline_seconds,
-            )
+            if images:
+                result = await asyncio.wait_for(
+                    _with_limit(
+                        _answer_with_images(
+                            question, images, history, thinking_enabled, feedback_context
+                        )
+                    ),
+                    timeout=settings.agent_deadline_seconds,
+                )
+            else:
+                result = await asyncio.wait_for(
+                    _with_limit(
+                        agent.answer(
+                            question,
+                            thinking_enabled,
+                            history=history,
+                            feedback_context=feedback_context,
+                        )
+                    ),
+                    timeout=settings.agent_deadline_seconds,
+                )
+        except vision.VisionError as exc:
+            _write_trace(request_id, question, None, time.perf_counter() - started)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         except asyncio.TimeoutError:
             _write_trace(request_id, question, None, time.perf_counter() - started, timeout=True)
             raise HTTPException(
@@ -644,16 +792,25 @@ async def messages(request: Request):
 
         async def run() -> None:
             try:
+                if images:
+                    pending = _answer_with_images(
+                        question,
+                        images,
+                        history,
+                        thinking_enabled,
+                        feedback_context,
+                        progress=progress,
+                    )
+                else:
+                    pending = agent.answer(
+                        question,
+                        thinking_enabled,
+                        history=history,
+                        progress=progress,
+                        feedback_context=feedback_context,
+                    )
                 outcome["result"] = await asyncio.wait_for(
-                    _with_limit(
-                        agent.answer(
-                            question,
-                            thinking_enabled,
-                            history=history,
-                            progress=progress,
-                            feedback_context=feedback_context,
-                        )
-                    ),
+                    _with_limit(pending),
                     timeout=settings.agent_deadline_seconds,
                 )
             except asyncio.TimeoutError:

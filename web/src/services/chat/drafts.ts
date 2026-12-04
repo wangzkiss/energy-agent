@@ -3,7 +3,10 @@ import type { TranslationMessage } from '../../i18n/index.js'
 import { createId } from '../../utils/id.js'
 import {
   cancelUpload,
+  compressImage,
+  isAcceptedExt,
   isImage,
+  MAX_IMAGES,
   resolveMimeType,
   uploadAttachment,
   validateFiles,
@@ -57,20 +60,34 @@ const upload = (attachment: DraftAttachment, apiKey: string) => {
   ).catch(() => {})
 }
 
-/** 整批校验通过后才创建预览和开始上传。 */
-export const addDraftFiles = (
+/**
+ * 整批校验通过后才创建预览和开始上传。
+ * 图片先压到长边 1600 / ~1MB，再按压缩后的体积校验，避免大照片被体积上限直接挡掉。
+ */
+export const addDraftFiles = async (
   sessionId: string | null,
   files: File[],
   apiKey: string
-): TranslationMessage | null => {
+): Promise<TranslationMessage | null> => {
   if (files.length === 0) {
     return null
   }
-  const error = validateFiles(files, getDraft(sessionId).attachments.length)
+  if (files.some((file) => !isAcceptedExt(file.name))) {
+    return { key: 'uploadUnsupportedFormat' }
+  }
+  const existing = getDraft(sessionId).attachments
+  const prepared = await Promise.all(
+    files.map((file) => (isImage(resolveMimeType(file)) ? compressImage(file) : Promise.resolve(file)))
+  )
+  const error = validateFiles(prepared, existing.length)
   if (error) {
     return error
   }
-  const added = files.map((file): DraftAttachment => {
+  const images = prepared.filter((file) => isImage(resolveMimeType(file)))
+  if (existing.filter((item) => item.isImage).length + images.length > MAX_IMAGES) {
+    return { key: 'uploadMaxImages', params: { count: MAX_IMAGES } }
+  }
+  const added = prepared.map((file): DraftAttachment => {
     const image = isImage(resolveMimeType(file))
     return {
       id: createId(),

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -81,6 +82,8 @@ class LLMClient:
                 max_retries = DEFAULT_MAX_RETRIES
         self.max_retries = max(0, min(int(max_retries), 5))
         self.last_usage: dict[str, Any] = {}
+        # 最近一次模型调用失败的原因；成功后清空，供 /health 和错误提示使用。
+        self.last_error = ""
         self._transport = transport
         self._sleep = sleep or asyncio.sleep
 
@@ -106,6 +109,14 @@ class LLMClient:
         )
 
     async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST 到代理，瞬态错误重试；失败时记录原因再抛出。"""
+        try:
+            return await self._post_once(payload)
+        except LLMError as exc:
+            self.last_error = str(exc)
+            raise
+
+    async def _post_once(self, payload: dict[str, Any]) -> dict[str, Any]:
         """POST 到代理，瞬态错误重试；返回已解析的 JSON。"""
         if not self.configured:
             raise LLMError("模型未配置完整：需要 API 地址、API Key 和模型名")
@@ -149,6 +160,7 @@ class LLMClient:
             if isinstance(data.get("error"), dict):
                 raise LLMError(str(data["error"].get("message") or data["error"]))
             self._record_usage(data)
+            self.last_error = ""
             return data
         raise LLMError(last_error or "模型代理请求失败")
 
@@ -212,6 +224,63 @@ class LLMClient:
                 ],
             }
         data = await self._post(payload)
+        text = _anthropic_text(data) if self.protocol == "anthropic" else _openai_text(data)
+        if not text:
+            raise LLMError("模型没有返回 text 内容")
+        return text
+
+    async def complete_with_images(
+        self,
+        system: str,
+        user: str,
+        images: list[tuple[str, bytes]],
+        *,
+        max_tokens: int = 2200,
+        temperature: float = 0.2,
+    ) -> str:
+        """单轮多模态补全：把图片和文字一起发给模型。
+
+        images 是 [(mime_type, 原始字节)]；两种协议各自组装 content blocks，
+        这样上层（vision.py）不用关心代理是 Anthropic 还是 OpenAI 协议。
+        """
+        if not self.configured:
+            raise LLMError("模型未配置完整：需要 API 地址、API Key 和模型名")
+        if not images:
+            return await self.complete(system, user, max_tokens=max_tokens, temperature=temperature)
+
+        encoded = [(mime, base64.b64encode(data).decode("ascii")) for mime, data in images]
+        if self.protocol == "anthropic":
+            content: list[dict[str, Any]] = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime, "data": payload},
+                }
+                for mime, payload in encoded
+            ]
+            content.append({"type": "text", "text": user})
+            payload_json = {
+                "model": self.model,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "system": system,
+                "messages": [{"role": "user", "content": content}],
+            }
+        else:
+            content = [
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+                for mime, data in encoded
+            ]
+            content.append({"type": "text", "text": user})
+            payload_json = {
+                "model": self.model,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": content},
+                ],
+            }
+        data = await self._post(payload_json)
         text = _anthropic_text(data) if self.protocol == "anthropic" else _openai_text(data)
         if not text:
             raise LLMError("模型没有返回 text 内容")
