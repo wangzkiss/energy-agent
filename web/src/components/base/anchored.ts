@@ -19,6 +19,7 @@ export type AnchoredPosition = {
   left?: number
   right?: number
   maxHeight?: number
+  width?: number
 }
 
 export type AnchoredOptions = {
@@ -47,6 +48,8 @@ export type AnchoredOptions = {
    * 旧位置绘制一帧再回弹，所以需要这个同步入口。
    */
   measureKey?: unknown
+  /** 浮层宽度与触发元素同宽（配合 maxHeight 使用），用于下拉候选列表 */
+  matchAnchorWidth?: boolean
 }
 
 const clampLeft = (left: number, width: number) =>
@@ -93,6 +96,7 @@ export const useAnchoredPosition = <T extends HTMLElement, F extends HTMLElement
     minSpace = 160,
     measureFirstChild = false,
     measureKey,
+    matchAnchorWidth = false,
   }: AnchoredOptions = {}
 ) => {
   const anchorRef = useRef<T | null>(null) as MutableRefObject<T | null>
@@ -106,7 +110,8 @@ export const useAnchoredPosition = <T extends HTMLElement, F extends HTMLElement
       previous.top === next.top &&
       previous.left === next.left &&
       previous.right === next.right &&
-      previous.maxHeight === next.maxHeight
+      previous.maxHeight === next.maxHeight &&
+      previous.width === next.width
         ? previous
         : next
     )
@@ -161,8 +166,20 @@ export const useAnchoredPosition = <T extends HTMLElement, F extends HTMLElement
           : rect.bottom + offset,
       right: Math.max(VIEWPORT_PADDING, window.innerWidth - rect.right),
       maxHeight: height,
+      ...(matchAnchorWidth ? { width: rect.width } : {}),
     })
-  }, [align, alignOffset, applyPosition, floatingRef, getAnchor, maxHeight, minSpace, offset, side])
+  }, [
+    align,
+    alignOffset,
+    applyPosition,
+    floatingRef,
+    getAnchor,
+    matchAnchorWidth,
+    maxHeight,
+    minSpace,
+    offset,
+    side,
+  ])
 
   // 打开时与内容变化时同步测量，必须在绘制前完成
   useLayoutEffect(() => {

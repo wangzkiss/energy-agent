@@ -124,7 +124,7 @@ export const en = {
   modelSettingProtocolOpenai: 'OpenAI Chat Completions',
   modelSettingModel: 'Model name',
   modelSettingModelPlaceholder: 'e.g. deepseek-flash',
-  modelSettingModelHint: '{count} models available; pick one from the suggestions',
+  modelSettingModelHint: '{count} models available; click the arrow to browse all of them',
   modelSettingApiKey: 'API key',
   modelSettingApiKeySaved: 'Configured; leave blank to keep it',
   modelSettingApiKeyPlaceholder: 'Enter the model service API key',

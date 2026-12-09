@@ -7,6 +7,7 @@ import {
 } from '../../services/modelConfig.js'
 import { useTranslate } from '../../i18n/index.js'
 import { Button } from '../base/Button.js'
+import { Combobox } from '../base/Combobox.js'
 import { Select } from '../base/Select.js'
 import styles from './Settings.module.css'
 
@@ -141,28 +142,22 @@ export const ModelSetting = () => {
           />
         </div>
 
-        <label className={styles.modelField}>
+        <div className={styles.modelField}>
           <span className={styles.label}>{t('modelSettingModel')}</span>
-          <input
-            className={styles.modelInput}
+          <Combobox
+            ariaLabel={t('modelSettingModel')}
+            inputClassName={styles.modelInput}
             value={model}
-            spellCheck={false}
-            autoComplete="off"
-            list="energy-agent-model-options"
+            options={models}
             placeholder={t('modelSettingModelPlaceholder')}
-            onChange={(event) => setModel(event.target.value)}
+            onChange={setModel}
           />
-          <datalist id="energy-agent-model-options">
-            {models.map((name) => (
-              <option key={name} value={name} />
-            ))}
-          </datalist>
           {models.length ? (
             <span className={styles.modelHint}>
               {t('modelSettingModelHint', { count: models.length })}
             </span>
           ) : null}
-        </label>
+        </div>
 
         <label className={styles.modelField}>
           <span className={styles.label}>{t('modelSettingApiKey')}</span>

@@ -119,7 +119,7 @@ export const zh = {
   modelSettingProtocolOpenai: 'OpenAI Chat Completions',
   modelSettingModel: '模型名称',
   modelSettingModelPlaceholder: '例如 deepseek-flash',
-  modelSettingModelHint: '已获取 {count} 个可用模型，点击模型名称可直接选择',
+  modelSettingModelHint: '已获取 {count} 个可用模型，点击右侧箭头可展开全部模型',
   modelSettingApiKey: 'API Key',
   modelSettingApiKeySaved: '已配置，留空表示不修改',
   modelSettingApiKeyPlaceholder: '请输入模型服务的 API Key',
