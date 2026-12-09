@@ -59,7 +59,10 @@ const config: Configuration = {
     ],
   },
   plugins: [
-    new rspack.HtmlRspackPlugin({ template: './src/index.html' }),
+    new rspack.HtmlRspackPlugin({
+      template: './src/index.html',
+      favicon: './src/assets/favicon.svg',
+    }),
     new rspack.DefinePlugin({ __API_ORIGIN__: JSON.stringify(API_ORIGIN) }),
   ],
   devServer: {
