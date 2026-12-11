@@ -290,7 +290,19 @@ def detect_intent(question: str) -> str:
         return "cold_station"
     if any(
         word in lowered
-        for word in ("mysql", "业务库", "关系库", "工单", "设备台账", "设备档案", "表计档案")
+        for word in (
+            "mysql",
+            "业务库",
+            "关系库",
+            "工单",
+            "设备台账",
+            "设备档案",
+            "表计档案",
+            "策略",
+            "定时",
+            "计划",
+            "日程",
+        )
     ):
         return "mysql"
     if any(word in text for word in ("告警", "报警")):
@@ -617,6 +629,10 @@ def should_investigate(question: str) -> bool:
             "mysql",
             "业务库",
             "关系库",
+            "策略",
+            "定时",
+            "计划",
+            "日程",
             "昨天",
             "今天",
             "今日",
@@ -1218,10 +1234,28 @@ class EnergyAgent:
                 return self._investigation_result(
                     intent, title, question, investigation, context, thinking_enabled
                 )
+            # 调查失败且留有错误原因时，先说明失败（含 403 等），不能拿能力清单/
+            # 租户卡片当答案——那是答非所问（真实差评）。
+            failed_error = _INVESTIGATION_ERROR.get()
+            if failed_error and (intent == "mysql" or should_investigate(question)):
+                facts = self._base_facts(intent, question, start, end, range_label, tenant_facts)
+                if context.has_context:
+                    facts["conversation"] = context.as_facts()
+                facts["model_error"] = failed_error
+                return AgentResult(
+                    intent=intent,
+                    title="查询未完成",
+                    answer=self._model_unavailable_answer(requested_tenant, failed_error),
+                    thinking=thinking,
+                    facts=facts,
+                )
             if intent == "mysql":
                 facts = self._base_facts(intent, question, start, end, range_label, tenant_facts)
                 if context.has_context:
                     facts["conversation"] = context.as_facts()
+                model_error = _INVESTIGATION_ERROR.get()
+                if model_error:
+                    facts["model_error"] = model_error
                 return AgentResult(
                     intent=intent,
                     title=title,
@@ -1229,7 +1263,8 @@ class EnergyAgent:
                         "### 结论\n\n"
                         "这次 MySQL 只读调查没有完成：可能是数据源未开启、模型未配置，"
                         "或当前租户库不可访问。没有用其它指标替代，也没有编造数字。\n\n"
-                        "### 限制\n\n"
+                        + (f"- 失败原因：{model_error}\n\n" if model_error else "")
+                        + "### 限制\n\n"
                         "- 所有 MySQL 查询都必须经过 Archery 只读通道和 SQL Guard。\n"
                         "- 可先确认 `MYSQL_ENABLED`、`MYSQL_ARCHERY_INSTANCE` 与租户库是否存在。"
                     ),
@@ -1270,14 +1305,27 @@ class EnergyAgent:
             elif intent == "unknown":
                 # 带数据诉求的开放问题（如“荣耀下定时策略包含 H1 的有哪些”）失败时，
                 # 不能拿“已识别租户”的卡片糊弄，必须说明模型/调查为什么没完成。
+                # 带数据诉求的问题（如“荣耀下定时策略包含 H1 的有哪些”）不能拿
+                # “已识别租户”卡片当答案——那是答非所问（真实差评）；纯租户问题仍回卡片。
                 model_error = _INVESTIGATION_ERROR.get()
-                if should_investigate(question) and model_error:
+                if should_investigate(question):
                     facts = self._base_facts(intent, question, start, end, range_label, tenant_facts)
-                    facts["model_error"] = model_error
+                    if model_error:
+                        facts["model_error"] = model_error
+                    answer = (
+                        self._model_unavailable_answer(requested_tenant, model_error)
+                        if model_error
+                        else (
+                            f"已定位租户 **{requested_tenant.name or requested_tenant.code}**，"
+                            "但这次没能完成对你问题的数据查询。\n\n"
+                            "建议：把问题拆得更具体（对象 + 时间 + 指标），"
+                            "或稍后重试；若持续失败请检查模型服务配置。"
+                        )
+                    )
                     return AgentResult(
                         intent=intent,
                         title="查询未完成",
-                        answer=self._model_unavailable_answer(requested_tenant, model_error),
+                        answer=answer,
                         thinking=thinking,
                         facts=facts,
                     )
@@ -2985,6 +3033,10 @@ class EnergyAgent:
                 "设备档案",
                 "表计档案",
                 "工单",
+                "策略",
+                "定时",
+                "计划",
+                "日程",
             )
         ):
             return True
